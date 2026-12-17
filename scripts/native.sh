@@ -14,16 +14,12 @@ registry_image=docker.io/library/registry@sha256:6c5666b861f3505b116bb9aa9b25175
 registry=127.0.0.1:5500
 builder=localhost/sleet-ci/builder:qualified
 runtime=localhost/sleet-ci/runtime:qualified
-schema_path=/opt/sleet/spec/002.5.0/UCI_MessageDefinitions_v2_5_0.xsd
 py=(python3 "$ci/scripts/native_evidence.py" "$ctl" "$ev" "$QUAL_ARCH")
 
 cleanup() {
     local status=$?
     set +e
-    podman logs sleet-broker > "$ev/logs/broker.log" 2>&1 || :
-    podman rm -f sleet-broker sleet-registry-qualification >/dev/null 2>&1 || :
-    podman network rm sleet-qualification >/dev/null 2>&1 || :
-    if [[ -d $tmp/harness-output ]]; then podman unshare chown -R 0:0 "$tmp/harness-output"; fi
+    podman rm -f sleet-registry-qualification >/dev/null 2>&1 || :
     rm -rf -- "$tmp"
     disk after-cleanup
     exit "$status"
@@ -69,7 +65,7 @@ registry_blob() {
         > "$ev/$kind.config.json" &&
     podman pull --tls-verify=false "$registry/sleet/$kind@$(cat "$tmp/$kind.digest")" &&
     podman image inspect "$registry/sleet/$kind@$(cat "$tmp/$kind.digest")" > "$tmp/$kind.pulled.json" &&
-    "${py[@]}" image "$kind" "$(cat "$tmp/$kind.digest")" "$image" "$tmp/registry" "$tmp/$kind.pulled.json"
+    "${py[@]}" image "$kind" "$(cat "$tmp/$kind.digest")" "$image" "$tmp/registry" "$tmp/$kind.pulled.json" "$ci/transfer-$QUAL_ARCH"
 }
 
 sbom() {
@@ -87,41 +83,6 @@ runtime_scan() {
         --output "$ev/container-scan.json" "$registry/sleet/runtime@$(cat "$tmp/runtime.digest")" || code=$?
     trivy --cache-dir "$tmp/trivy" version --format json > "$ev/trivy-db.json" || return
     return "$code"
-}
-
-broker_ready() {
-    local i state
-    for ((i=0; i<60; i++)); do
-        state=$(podman inspect --format '{{.State.Status}}' sleet-broker) || return
-        printf '%s\n' "$state"
-        if [[ $state != running ]]; then return 1; fi
-        if podman healthcheck run sleet-broker; then return; fi
-        sleep 2
-    done
-    return 1
-}
-
-harness_setup() {
-    local expected
-    expected=$("${py[@]}" harness-digest) &&
-    harness_image="registry.gitlab.com/open-arsenal/ams-gra/hello-world-sk/test/la-cal-harness@$expected" &&
-    podman pull "$harness_image" &&
-    podman image inspect "$harness_image" > "$tmp/harness-inspect.json" &&
-    "${py[@]}" harness "$tmp/harness-inspect.json" &&
-    podman run --rm --network none "$harness_image" python -m la_cal_harness.preflight --help &&
-    podman run --rm --network none "$harness_image" sha256sum \
-        /opt/harness/spec/002.5.0/UCI_MessageDefinitions_v2_5_0.xsd \
-        /opt/harness/spec/002.5.0/UCI_SecurityMarkings_v2_5_0.xsd > "$tmp/harness-schema.sha256" &&
-    "${py[@]}" schema "$tmp/harness-schema.sha256"
-}
-
-harness_on() {
-    local network=$1
-    shift
-    podman run -i --rm --network "$network" --userns=host \
-        -v "$source_dir/config/harness.yaml:/harness/config/sleet.yaml:ro" \
-        -v "$tmp/harness-output:/evidence:rw" -e LACAL_TARGET_URL=ws://sleet:9000 \
-        -e LACAL_CONFIG=/harness/config/sleet.yaml "$harness_image" "$@"
 }
 
 tools() {
@@ -147,12 +108,20 @@ tools() {
 trap cleanup EXIT
 disk initial
 python3 "$ci/scripts/provenance.py" check "$ctl" "$source_dir"
+python3 - "$ctl" <<'PY'
+import json, sys
+if json.load(open(sys.argv[1]))["source"]["commit"] != "53393423af7078000b07176a24bf4b838fbe8e48":
+    raise SystemExit("Complete image transfer requires separate source and licensing review")
+PY
 "${py[@]}" init
 python3 "$ci/scripts/tools.py" --directory "$tmp/bin" syft trivy cyclonedx
 export PATH="$tmp/bin:$PATH"
 record native tools
 record source_contract "${py[@]}" source "$source_dir"
-record builder_build podman build --layers=false --format docker --target builder -t "$builder" \
+cp "$source_dir/LICENSE" "$ev/Sleet-LICENSE"
+cp "$source_dir/LICENSES/uci-schema/LICENSE" "$ev/UCI-LICENSE"
+label=(--label org.opencontainers.image.source=https://github.com/zackboll/sleet-ci)
+record builder_build podman build --layers=false --format docker "${label[@]}" --target builder -t "$builder" \
     -f "$source_dir/Containerfile" "$source_dir"
 disk builder-built
 podman image inspect "$builder" > "$tmp/builder-inspect.json"
@@ -172,7 +141,7 @@ disk after-validation
 rm -rf -- "$source_dir/target"
 
 # Build for diagnostics even when strict source checks fail; the final verdict never treats it as qualified.
-record runtime_build podman build --layers=false --format docker --target runtime \
+record runtime_build podman build --layers=false --format docker "${label[@]}" --target runtime \
     --build-arg BUILDER_PREFIX=localhost/sleet-ci/ --build-arg BUILDER_TAG=:qualified \
     -t "$runtime" -f "$source_dir/Containerfile" "$source_dir"
 podman image inspect "$runtime" > "$ev/runtime.podman-inspect.json"
@@ -191,27 +160,5 @@ for kind in builder runtime; do
     rm -rf -- "$tmp/registry"
     disk "after-$kind-catalog"
 done
-runtime="$registry/sleet/runtime@$(cat "$tmp/runtime.digest")"
-
-record harness_image harness_setup
-"${py[@]}" harness-config "$source_dir" "$tmp/harness-server.toml"
-mkdir "$tmp/harness-output"
-podman unshare chown 1000:1000 "$tmp/harness-output"
-record harness_inventory harness_on none python - < "$ci/scripts/harness_inventory.py"
-cp "$ev/logs/harness_inventory.log" "$ev/harness.inventory.json"
-# The source config names ./config/harness-services.d relative to /opt/sleet.
-podman network create --internal sleet-qualification
-record broker_start podman run -d --pull=never --name sleet-broker --network sleet-qualification --network-alias sleet \
-    --userns=host \
-    -v "$tmp/harness-server.toml:/opt/sleet/config/harness-server.toml:ro" \
-    -v "$source_dir/config/harness-services.d:/opt/sleet/config/harness-services.d:ro" \
-    "$runtime" /opt/sleet/config/harness-server.toml
-record readiness broker_ready
-record preflight harness_on sleet-qualification python -m la_cal_harness.preflight --config /harness/config/sleet.yaml --url ws://sleet:9000 || :
-record exhaustive harness_on sleet-qualification pytest /harness/tests/cert/ -c /harness/pyproject.toml -v -rs \
-    --validation-tier exhaustive --junitxml=/evidence/junit.xml \
-    --validation-report=/evidence/validation.json --validation-failures=/evidence/validation-failures.json || :
-podman unshare chown -R 0:0 "$tmp/harness-output"
-cp -a "$tmp/harness-output/." "$ev/"
 record final_source python3 "$ci/scripts/provenance.py" check "$ctl" "$source_dir"
 "${py[@]}" finish

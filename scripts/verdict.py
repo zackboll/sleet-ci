@@ -6,8 +6,9 @@ import json
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
-from native_evidence import NATIVE
+from native_evidence import NATIVE, PULL, HEALTH_TEST, check_selected
 from image_content import INDEX_MEDIA, MANIFEST_MEDIA
+from shared import KINDS, child_evidence, package, qualify_tag
 from security_evidence import scan_gate
 from provenance import (GITHUB, GITLAB, HARNESS_INDEX, HARNESS_PLATFORMS, INITIAL, SCHEMA_FILES,
                         SCHEMA_REF, campaign_context, digest, read_json, require, sha, write_json)
@@ -111,7 +112,7 @@ def image_descriptor(path, kind, arch):
             "image config content mismatch")
     require(inspection["schema_files"] == SCHEMA_FILES and inspection["Architecture"] == arch, "image inspection mismatch")
     require(read_json(path / f"{kind}.content.json") == {
-        "manifest_digest": content_digest, "pulled_digest": content_digest, "platform": arch,
+        "manifest_digest": content_digest, "pulled_config_id": m["config"]["digest"], "platform": arch,
         "blobs": [{key: entry[key] for key in ("digest", "size")} for entry in [m["config"], *m["layers"]]],
     }, "missing or mismatched child content verification")
     sha(inspection["release_sha256"], 64)
@@ -130,6 +131,44 @@ def manifest_index(descriptors):
     return {"schemaVersion": 2, "mediaType": INDEX_MEDIA, "manifests": descriptors}
 
 
+def shared_check(root, ctl, descriptors):
+    shared = root / "shared"
+    publication = read_json(shared / "publication.json")
+    require(publication["campaign"] == ctl and set(publication["images"]) == set(KINDS), "shared campaign mismatch")
+    for kind, children in descriptors.items():
+        path = shared / f"{kind}.index.json"
+        require(read_json(path) == manifest_index(children), f"{kind}: shared index child mismatch")
+        require(publication["images"][kind] == {
+            "digest": "sha256:" + digest(path.read_bytes()), "repository": f"ghcr.io/{package(kind)}",
+            "tag": qualify_tag(ctl), "children": children,
+            "package": {"name": package(kind).split("/", 1)[1], "visibility": "private", "repository": "zackboll/sleet-ci"},
+        }, f"{kind}: shared publication identity mismatch")
+    return publication["images"]
+
+
+def pull_check(path, native, arch, ctx, indexes):
+    require(read_json(path / "context.json") == ctx, "native pull provenance mismatch")
+    result_check(path, PULL)
+    for kind in KINDS:
+        raw, child, entries = child_evidence(native, kind, arch)
+        spec = json.loads(raw)
+        config = read_json(native / f"{kind}.config.json")
+        require(read_json(path / f"{kind}.selection.json") == {
+            "index": indexes[kind]["digest"], "child": child["digest"], "config": spec["config"]["digest"],
+            "architecture": arch, "blobs": entries,
+        }, f"{kind}: manifest selection mismatch")
+        check_selected(read_json(path / f"{kind}.pulled.json")[0], spec, config, arch)
+        inspect = read_json(path / f"{kind}.inspect.json")
+        require(inspect == read_json(native / f"{kind}.inspect.json"), f"{kind}: pulled image inspection differs")
+        if kind == "runtime":
+            require(inspect["config"]["Healthcheck"]["Test"] == HEALTH_TEST, "incorrect pulled runtime health metadata")
+            require((native / "runtime-server.toml").read_bytes() == (path / "runtime-server.toml").read_bytes(),
+                    "pulled runtime configuration mismatch")
+    require((path / "logs/broker.log").stat().st_size > 0, "missing broker logs")
+    require((path / "harness-schema.sha256").stat().st_size > 0, "missing harness schema evidence")
+    return harness_check(path, arch)
+
+
 def verify(root, out, campaign, mandatory_jobs):
     ctl = read_json(root / "controller" / "controller.json")
     controller_check(ctl, campaign)
@@ -138,34 +177,37 @@ def verify(root, out, campaign, mandatory_jobs):
     require(read_json(security / "context.json") == ctl, "security source identity mismatch")
     result_check(security, SECURITY, ("sast_raw", "secrets_raw"))
     security_disposition = scan_gate(security, ctl)
-    require(any(r["Target"] == "Containerfile" for r in read_json(security / "iac.json")["Results"]), "Containerfile not scanned")
+    iac = read_json(security / "iac.json")["Results"]
+    require(any(r["Target"] == "Containerfile" for r in iac) and not any(
+        item.get("Status") == "FAIL" for row in iac for item in (row.get("Misconfigurations") or [])), "incomplete or failed IaC scan")
     descriptors = {"builder": [], "runtime": []}
-    verdict = {"campaign": ctl, "architecture": {}, "indexes": {}, "security": security_disposition,
-               "disposition": "BLOCKED_MANIFEST_PARITY",
-               "manifest_scope": "Verified native child content; no shared pullable multi-platform index verified"}
+    context = {}
+    verdict = {"campaign": ctl, "architecture": {}, "security": security_disposition}
     for arch, (machine, runner_arch) in MACHINES.items():
         path = root / f"native-{arch}"
-        require(read_json(path / "context.json") == {"campaign": ctl, "architecture": arch, "host_machine": machine,
-                "runner_os": "Linux", "runner_arch": runner_arch}, f"{arch}: architecture or source identity mismatch")
-        result_check(path, NATIVE)
+        context[arch] = {"campaign": ctl, "architecture": arch, "host_machine": machine,
+                         "runner_os": "Linux", "runner_arch": runner_arch}
+        require(read_json(path / "context.json") == context[arch], f"{arch}: architecture or source identity mismatch")
+        codes = result_check(path, NATIVE)
         require((path / "THIRD_PARTY_LICENSES.html").stat().st_size > 0, "missing license evidence")
-        require((path / "logs/broker.log").stat().st_size > 0, "missing broker logs")
         require(read_json(path / "trivy-db.json")["VulnerabilityDB"]["UpdatedAt"], "missing vulnerability DB provenance")
-        require(read_json(path / "container-scan.json")["Results"], "empty runtime vulnerability scan")
-        harness = harness_check(path, arch)
+        scan = read_json(path / "container-scan.json")["Results"]
+        require(scan and not any(row.get("Vulnerabilities") for row in scan), "empty or failed runtime vulnerability scan")
         require(read_json(path / "builder.inspect.json")["release_sha256"] == read_json(path / "runtime.inspect.json")["release_sha256"],
                 "release executable mismatch")
         for kind in descriptors:
             descriptors[kind].append(image_descriptor(path, kind, arch))
-        verdict["architecture"][arch] = {"result": "passed", "harness": harness, "audit": 0, "deny": 0}
-    require(mandatory_jobs == ["success", "success", "success"],
+        verdict["architecture"][arch] = {"result": "passed", "audit": codes["audit"], "deny": codes["deny"],
+                                        "sboms": {k: read_json(path / f"{k}.sbom.json") for k in KINDS}}
+    require(mandatory_jobs == ["success"] * 5,
             f"mandatory jobs did not all succeed: {mandatory_jobs}")
-    for kind, entries in descriptors.items():
-        index_file = out / f"{kind}.index.json"
-        index = manifest_index(entries)
-        write_json(index_file, index)
-        require(read_json(index_file) == index, f"{kind} OCI index round-trip mismatch")
-        verdict["indexes"][kind] = {"digest": "sha256:" + digest(index_file.read_bytes()), "children": entries}
+    verdict["indexes"] = shared_check(root, ctl, descriptors)
+    for arch in MACHINES:
+        evidence = verdict["architecture"][arch]
+        evidence["harness"] = pull_check(root / f"pulled-{arch}", root / f"native-{arch}", arch, context[arch], verdict["indexes"])
+        for kind in KINDS:
+            evidence["sboms"][kind]["index_digest"] = verdict["indexes"][kind]["digest"]
+    verdict["disposition"] = "READY_FOR_INDEPENDENT_REVIEW"
     write_json(out / "verdict.json", verdict)
     return verdict
 
@@ -174,11 +216,10 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("artifacts", type=Path)
     cli.add_argument("output", type=Path)
-    cli.add_argument("mandatory_jobs", nargs=3, metavar="JOB_RESULT")
+    cli.add_argument("mandatory_jobs", nargs=5, metavar="JOB_RESULT")
     args = cli.parse_args()
     evidence = verify(args.artifacts, args.output, campaign_context(), args.mandatory_jobs)
     print(evidence)
-    raise SystemExit(evidence["disposition"])
 
 
 if __name__ == "__main__":

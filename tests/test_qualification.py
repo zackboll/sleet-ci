@@ -13,8 +13,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import provenance as p
 import verdict as v
 from image_content import verify_blobs
-from native_evidence import HEALTH_TEST, healthcheck
+from native_evidence import HEALTH_TEST, PULL, healthcheck
 from security_evidence import SAST, SECRET
+from shared import KINDS, child_evidence, package, qualify_tag
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -75,11 +76,16 @@ class EvidenceTests(unittest.TestCase):
             p.write_json(sec / f"{name}.json", {"paths": {"scanned": ["fixture"]}, "results": [], "errors": []})
         p.write_json(sec / "scan-targets.json", {"sast": ["fixture"], "compose": ["fixture"]})
         p.write_json(sec / "iac.json", {"Results": [{"Target": "Containerfile"}]})
+        shared = self.root / "shared"
+        descriptors = {kind: [] for kind in KINDS}
         for arch, (machine, github_arch) in v.MACHINES.items():
             fixture = self.root / f"native-{arch}"
             self.result_files(fixture, v.NATIVE)
             p.write_json(fixture / "context.json", {"campaign": self.ctl, "architecture": arch,
                          "host_machine": machine, "runner_os": "Linux", "runner_arch": github_arch})
+            pulled = self.root / f"pulled-{arch}"
+            self.result_files(pulled, PULL)
+            shutil.copyfile(fixture / "context.json", pulled / "context.json")
             p.write_json(fixture / "harness.image.json", {"digest": p.HARNESS_PLATFORMS[arch], "architecture": arch})
             meta = {"tier": "exhaustive", "target_url": "ws://sleet:9000", "config": "/harness/config/sleet.yaml", "failed": 0}
             rows = [{"variant_id": f"type:strategy:{i}", "message_type": "type", "strategy": "strategy",
@@ -103,6 +109,31 @@ class EvidenceTests(unittest.TestCase):
             p.write_json(fixture / "container-scan.json", {"Results": [{"Target": "fixture"}]})
             for kind in ("builder", "runtime"):
                 self.image_files(fixture, kind, arch)
+                raw, child, entries = child_evidence(fixture, kind, arch)
+                descriptors[kind].append(child)
+                inspection = p.read_json(fixture / f"{kind}.inspect.json")
+                p.write_json(pulled / f"{kind}.pulled.json", [inspection])
+                p.write_json(pulled / f"{kind}.inspect.json", inspection)
+                p.write_json(pulled / f"{kind}.selection.json", {"child": child["digest"], "blobs": entries,
+                             "config": p.read_json(fixture / f"{kind}.manifest.json")["config"]["digest"], "architecture": arch})
+            for name in ("harness.image.json", "harness.inventory.json", "validation.json", "validation-failures.json", "junit.xml"):
+                shutil.copyfile(fixture / name, pulled / name)
+            (pulled / "logs/broker.log").write_text("fixture broker log")
+            (pulled / "harness-schema.sha256").write_text("fixture schema")
+            for path in (fixture, pulled):
+                (path / "runtime-server.toml").write_text("fixture config")
+        images = {}
+        for kind, entries in descriptors.items():
+            path = shared / f"{kind}.index.json"
+            p.write_json(path, v.manifest_index(entries))
+            identity = "sha256:" + p.digest(path.read_bytes())
+            images[kind] = {"digest": identity, "children": entries, "repository": f"ghcr.io/{package(kind)}",
+                            "tag": qualify_tag(self.ctl), "package": {"name": package(kind).split("/", 1)[1],
+                            "repository": "zackboll/sleet-ci", "visibility": "private"}}
+            for arch in v.MACHINES:
+                selection = self.root / f"pulled-{arch}/{kind}.selection.json"
+                p.write_json(selection, p.read_json(selection) | {"index": identity})
+        p.write_json(shared / "publication.json", {"campaign": self.ctl, "images": images})
 
     @staticmethod
     def result_files(root, results):
@@ -117,30 +148,33 @@ class EvidenceTests(unittest.TestCase):
         plat = {"os": "linux", "architecture": arch}
         config = root / f"{kind}.config.json"
         layer = "sha256:" + "b" * 64
-        p.write_json(config, plat | {"rootfs": {"diff_ids": [layer]}})
+        p.write_json(config, plat | {"rootfs": {"diff_ids": [layer]},
+                     "config": {"Labels": {"org.opencontainers.image.source": p.COMPANION}}})
         manifest = root / f"{kind}.manifest.json"
         p.write_json(manifest, {"schemaVersion": 2, "mediaType": v.MANIFEST_MEDIA,
                      "config": {"digest": "sha256:" + p.digest(config.read_bytes()), "size": config.stat().st_size},
                       "layers": [{"digest": layer, "size": 1}]})
         image_digest = "sha256:" + p.digest(manifest.read_bytes())
         p.write_json(root / f"{kind}.image.json", {"digest": image_digest, "platform": plat, "size": manifest.stat().st_size})
+        config_desc = p.read_json(manifest)["config"]
         p.write_json(root / f"{kind}.content.json", {"manifest_digest": image_digest, "platform": arch,
-                     "pulled_digest": image_digest, "blobs": [p.read_json(manifest)["config"], {"digest": layer, "size": 1}]})
+                     "pulled_config_id": config_desc["digest"], "blobs": [config_desc, {"digest": layer, "size": 1}]})
         p.write_json(root / f"{kind}.inspect.json", {"Architecture": arch, "schema_files": p.SCHEMA_FILES,
-                     "RootFS": {"Layers": [layer]}, "release_sha256": "c" * 64})
+                     "Os": "linux", "Id": config_desc["digest"], "RootFS": {"Layers": [layer]},
+                     "release_sha256": "c" * 64, "config": {"Healthcheck": {"Test": HEALTH_TEST}}})
         cdx = root / f"{kind}.cdx.json"
         p.write_json(cdx, {"bomFormat": "CycloneDX", "specVersion": "1.6", "components": ["fixture"]})
         p.write_json(root / f"{kind}.sbom.json", {"architecture": arch, "image_digest": image_digest,
                      "sha256": p.digest(cdx.read_bytes()), "components": 1})
 
     def verify(self, statuses=None):
-        return v.verify(self.root, self.out, self.context, statuses or ["success"] * 3)
+        return v.verify(self.root, self.out, self.context, statuses or ["success"] * 5)
 
     def test_complete_case(self):
         result = self.verify()
         self.assertEqual(result["architecture"].keys(), v.MACHINES.keys())
         self.assertEqual(len(result["indexes"]["runtime"]["children"]), 2)
-        self.assertEqual(result["disposition"], "BLOCKED_MANIFEST_PARITY")
+        self.assertEqual(result["disposition"], "READY_FOR_INDEPENDENT_REVIEW")
 
     def test_wrong_source_across_jobs(self):
         path = self.root / "native-arm64/context.json"
@@ -170,7 +204,7 @@ class EvidenceTests(unittest.TestCase):
             self.verify()
 
     def test_smoke_presented_as_exhaustive(self):
-        path = self.root / "native-amd64/validation.json"
+        path = self.root / "pulled-amd64/validation.json"
         report = p.read_json(path)
         report["meta"]["tier"] = "smoke"
         p.write_json(path, report)
@@ -183,7 +217,7 @@ class EvidenceTests(unittest.TestCase):
             self.verify()
 
     def test_junit_skip_is_not_success(self):
-        path = self.root / "native-amd64/junit.xml"
+        path = self.root / "pulled-amd64/junit.xml"
         root = ET.parse(path)
         root.getroot().set("skipped", "1")
         ET.SubElement(root.getroot()[0], "skipped")
@@ -192,7 +226,7 @@ class EvidenceTests(unittest.TestCase):
             self.verify()
 
     def test_aggregate_count_does_not_hide_duplicate_variant(self):
-        path = self.root / "native-amd64/validation.json"
+        path = self.root / "pulled-amd64/validation.json"
         report = p.read_json(path)
         report["results"][-1] = report["results"][0]
         p.write_json(path, report)
@@ -200,7 +234,7 @@ class EvidenceTests(unittest.TestCase):
             self.verify()
 
     def test_aggregate_count_does_not_hide_replaced_junit_case(self):
-        path = self.root / "native-amd64/junit.xml"
+        path = self.root / "pulled-amd64/junit.xml"
         root = ET.parse(path)
         root.getroot()[0].set("name", root.getroot()[1].get("name"))
         root.write(path)
@@ -210,12 +244,12 @@ class EvidenceTests(unittest.TestCase):
     def test_unexpected_campaign(self):
         for field, value in (("attempt", 2), ("run_id", 43), ("ci_commit", "e" * 40)):
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, "wrong CI run"):
-                v.verify(self.root, self.out, self.context | {field: value}, ["success"] * 3)
+                v.verify(self.root, self.out, self.context | {field: value}, ["success"] * 5)
 
     def test_mandatory_job_must_succeed(self):
         for result in ("cancelled", "skipped", "failure"):
             with self.subTest(result=result), self.assertRaisesRegex(ValueError, "mandatory jobs"):
-                self.verify(["success", result, "success"])
+                self.verify(["success", result, "success", "success", "success"])
         self.assertFalse((self.out / "verdict.json").exists())
 
     def test_scanner_failure_and_missing_or_partial_scan(self):
@@ -248,15 +282,63 @@ class EvidenceTests(unittest.TestCase):
         secret = dict(zip(("RuleID", "File", "StartLine", "EndLine", "Commit"), SECRET, strict=True))
         p.write_json(sec / "secrets.json", {"findings": [secret]})
         (sec / "results/secrets_raw").write_text("1")
-        self.assertEqual(self.verify()["security"]["dispositions_pending_independent_review"], ["sast", "secrets"])
+        self.assertEqual(self.verify()["security"]["accepted_exact_source_false_positives"], ["sast", "secrets"])
         p.write_json(sec / "secrets.json", {"findings": [secret, secret | {"Commit": "f" * 40}]})
         with self.assertRaisesRegex(ValueError, "new, unrelated or duplicate findings"):
             self.verify()
 
     def test_child_content_evidence_mismatch(self):
         path = self.root / "native-arm64/runtime.content.json"
-        p.write_json(path, p.read_json(path) | {"pulled_digest": "sha256:" + "f" * 64})
+        p.write_json(path, p.read_json(path) | {"pulled_config_id": "sha256:" + "f" * 64})
         with self.assertRaisesRegex(ValueError, "mismatched child content"):
+            self.verify()
+
+    def test_missing_shared_index_or_pull(self):
+        index = self.root / "shared/builder.index.json"
+        snapshot = index.read_bytes()
+        index.unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.verify()
+        index.write_bytes(snapshot)
+        shutil.rmtree(self.root / "pulled-arm64")
+        with self.assertRaises(FileNotFoundError):
+            self.verify()
+
+    def test_replaced_shared_platform_or_child(self):
+        path = self.root / "shared/runtime.index.json"
+        original = path.read_bytes()
+        for key, value in (("platform", {"os": "linux", "architecture": "ppc64le"}), ("digest", "sha256:" + "f" * 64)):
+            path.write_bytes(original)
+            index = p.read_json(path)
+            index["manifests"][0][key] = value
+            p.write_json(path, index)
+            with self.assertRaisesRegex(ValueError, "shared index child mismatch"):
+                self.verify()
+
+    def test_pull_selection_and_layer_content(self):
+        path = self.root / "pulled-arm64/runtime.selection.json"
+        selection = p.read_json(path)
+        for key, value in (("child", "sha256:" + "f" * 64), ("blobs", selection["blobs"][:-1])):
+            p.write_json(path, selection | {key: value})
+            with self.assertRaisesRegex(ValueError, "manifest selection mismatch"):
+                self.verify()
+        p.write_json(path, selection)
+        pulled = path.with_name("runtime.pulled.json")
+        info, = p.read_json(pulled)
+        p.write_json(pulled, [info | {"Id": "f" * 64}])
+        with self.assertRaisesRegex(ValueError, "selected child config"):
+            self.verify()
+
+    def test_runtime_health_and_sbom_mismatch(self):
+        for prefix in ("native", "pulled"):
+            path = self.root / f"{prefix}-amd64/runtime.inspect.json"
+            info = p.read_json(path)
+            p.write_json(path, info | {"config": {"Healthcheck": {"Test": ["NONE"]}}})
+        with self.assertRaisesRegex(ValueError, "runtime health metadata"):
+            self.verify()
+        path = self.root / "native-amd64/builder.sbom.json"
+        p.write_json(path, p.read_json(path) | {"image_digest": "sha256:" + "f" * 64})
+        with self.assertRaisesRegex(ValueError, "wrong SBOM binding"):
             self.verify()
 
 
@@ -282,7 +364,8 @@ class InfrastructureTests(unittest.TestCase):
             (work / "scripts/verdict.py").write_text("print('deliberate rejection')\nraise SystemExit(37)\n")
             result = subprocess.run(["bash", REPO / "scripts/verify_campaign.sh"], cwd=work, capture_output=True,
                                     env=os.environ | {"ATTEMPT": "1", "RESOLVE_RESULT": "success",
-                                                      "NATIVE_RESULT": "success", "SECURITY_RESULT": "success"})
+                                      "NATIVE_RESULT": "success", "SECURITY_RESULT": "success",
+                                      "PUBLISH_RESULT": "success", "PULL_RESULT": "success"})
             self.assertEqual(result.returncode, 37)
             self.assertIn("deliberate rejection", (work / "verdict/verification.log").read_text())
 

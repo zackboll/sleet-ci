@@ -16,11 +16,14 @@ git init -q "$tmp/rules"
 git -C "$tmp/rules" fetch -q --depth=1 https://github.com/semgrep/semgrep-rules.git "$rules"
 git -C "$tmp/rules" checkout -q --detach FETCH_HEAD
 test "$(git -C "$tmp/rules" rev-parse HEAD)" = "$rules"
-touch "$tmp/empty.semgrepignore"
+# Docker cannot create a nested bind target inside a read-only bind. Stage
+# tracked source separately; leave the checkout and Gitleaks history untouched.
+mkdir "$tmp/scan"
+git -C source archive HEAD | tar -x -C "$tmp/scan"
+: > "$tmp/scan/.semgrepignore"
 semgrep_run() {
     docker run --rm --network none -e SEMGREP_SEND_METRICS=off \
-        -v "$ci/source:/src:ro" -v "$tmp/rules/rust/lang/security:/rules:ro" -v "$ci/policy:/policy:ro" \
-        -v "$tmp/empty.semgrepignore:/src/.semgrepignore:ro" \
+        -v "$tmp/scan:/src:ro" -v "$tmp/rules/rust/lang/security:/rules:ro" -v "$ci/policy:/policy:ro" \
         -w /src "$semgrep" semgrep "$@"
 }
 { git --version; docker version; trivy --version; gitleaks version; printf '%s\n' "$semgrep" "$rules";

@@ -5,10 +5,11 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import subprocess
 import tomllib
 
-from image_content import MANIFEST_MEDIA, verify_blobs
+from image_content import MANIFEST_MEDIA, blob_path, verify_blobs
 from provenance import (HARNESS_PLATFORMS, HARNESS_TAG, SCHEMA_FILES, SCHEMA_REF,
                         SCHEMA_REPO, SCHEMA_VERSION, digest, read_json, require, sha, write_json)
 
@@ -19,15 +20,24 @@ VALIDATION = frozenset("builder_environment builder_tools fmt clippy doc generat
                        "license_artifact all_features_clippy all_features_test".split())
 NATIVE = VALIDATION | frozenset("native source_contract builder_build validate tracked_unchanged runtime_build "
                                "runtime_inspect health_negative builder_transport runtime_transport builder_manifest runtime_manifest "
-                               "builder_sbom runtime_sbom container_scan harness_image harness_inventory broker_start readiness "
-                               "preflight exhaustive final_source".split())
+                               "builder_sbom runtime_sbom container_scan final_source".split())
+PULL = frozenset("pull_builder pull_runtime builder_identity runtime_identity builder_rust health_negative "
+                 "harness_image harness_inventory broker_start readiness preflight exhaustive final_source".split())
 
 
 def podman(*args):
     return subprocess.check_output(["podman", *args], timeout=60)
 
 
-def image_info(ev, kind, image_digest, local_image, arch, registry, pulled_path):
+def init_context(ev, ctl, arch):
+    for name in ("results", "logs"):
+        (ev / name).mkdir(parents=True, exist_ok=True)
+    write_json(ev / "context.json", {"campaign": ctl, "architecture": arch,
+               "host_machine": platform.machine(), "runner_os": os.environ["RUNNER_OS"],
+               "runner_arch": os.environ["RUNNER_ARCH"]})
+
+
+def image_info(ev, kind, image_digest, local_image, arch, registry, pulled_path, transfer):
     manifest_file = ev / f"{kind}.manifest.json"
     config_file = ev / f"{kind}.config.json"
     manifest = read_json(manifest_file)
@@ -42,15 +52,21 @@ def image_info(ev, kind, image_digest, local_image, arch, registry, pulled_path)
     local_layers = local["RootFS"]["Layers"]
     require(local_layers == config["rootfs"]["diff_ids"], "registry image filesystem differs from local image")
     pulled, = read_json(pulled_path)
-    require(pulled["Digest"] == image_digest and pulled["Architecture"] == arch and pulled["Os"] == "linux"
-            and pulled["RootFS"]["Layers"] == local_layers, "pulled child identity mismatch")
+    check_selected(pulled, manifest, config, arch)
     if kind == "runtime":
         require(config["config"]["Healthcheck"]["Test"] == healthcheck(pulled)["Test"] == HEALTH_TEST,
                 "runtime healthcheck lost in transport")
         for field in ("User", "Entrypoint", "WorkingDir", "Labels"):
             require(pulled["Config"][field] == local["config"][field], f"runtime {field} changed in transport")
+    blobs = verify_blobs(registry, manifest)
     write_json(ev / f"{kind}.content.json", {"manifest_digest": image_digest, "platform": arch,
-               "pulled_digest": pulled["Digest"], "blobs": verify_blobs(registry, manifest)})
+               "pulled_config_id": manifest["config"]["digest"], "blobs": blobs})
+    destination = Path(transfer) / kind
+    destination.mkdir(parents=True)
+    for entry in blobs:
+        path = destination / entry["digest"]
+        if not path.exists():
+            shutil.copyfile(blob_path(registry, entry["digest"]), path)
     write_json(ev / f"{kind}.image.json", {
         "digest": image_digest, "local_id": local_id, "mediaType": manifest["mediaType"],
         "size": manifest_file.stat().st_size, "platform": {"architecture": arch, "os": "linux"},
@@ -67,10 +83,17 @@ def healthcheck(info):
     return candidates[0]
 
 
-def inspect_image(ev, kind, path, arch):
+def check_selected(info, manifest, config, arch):
+    # A Podman local manifest may have different compressed layer descriptors.
+    # The image ID is the registry config hash, which binds all uncompressed layers.
+    require(info["Id"].removeprefix("sha256:") == manifest["config"]["digest"].removeprefix("sha256:")
+            and info["Architecture"] == arch and info["Os"] == "linux"
+            and info["RootFS"]["Layers"] == config["rootfs"]["diff_ids"], "selected child config or filesystem mismatch")
+
+
+def inspect_image(ev, kind, path, arch, ref):
     info, = read_json(path)
     require(info["Architecture"] == arch and info["Os"] == "linux", f"wrong {kind} local image platform")
-    ref = f"localhost/sleet-ci/{kind}:qualified"
     workdir = "/build" if kind == "builder" else "/opt/sleet"
     config = info["Config"]
     require(config["WorkingDir"] == workdir, f"wrong {kind} workdir")
@@ -133,20 +156,29 @@ def main():
     ev, arch, ctl = args.evidence, args.architecture, read_json(args.controller)
     match args.command, args.args:
         case "init", []:
-            write_json(ev / "context.json", {"campaign": ctl, "architecture": arch,
-                       "host_machine": platform.machine(), "runner_os": os.environ["RUNNER_OS"],
-                       "runner_arch": os.environ["RUNNER_ARCH"]})
-        case "finish", []:
+            init_context(ev, ctl, arch)
+        case "finish" | "finish-pull", []:
+            expected = NATIVE if args.command == "finish" else PULL
             results = {p.name: int(p.read_text()) for p in (ev / "results").iterdir()}
             write_json(ev / "results.json", results)
-            require(NATIVE <= results.keys(), f"missing results: {sorted(NATIVE - results.keys())}")
+            require(expected <= results.keys(), f"missing results: {sorted(expected - results.keys())}")
             require(not any(results.values()), f"failed required results: {[(k, v) for k, v in results.items() if v]}")
         case "source", [source]:
             source_contract(Path(source))
         case "inspect", [kind, path]:
-            inspect_image(ev, kind, path, arch)
-        case "image", [kind, image_digest, local_image, registry, pulled]:
-            image_info(ev, kind, image_digest, local_image, arch, registry, pulled)
+            inspect_image(ev, kind, path, arch, f"localhost/sleet-ci/{kind}:qualified")
+        case "inspect-pull", [kind, path, ref, native]:
+            native = Path(native)
+            check_selected(read_json(path)[0], read_json(native / f"{kind}.manifest.json"),
+                           read_json(native / f"{kind}.config.json"), arch)
+            inspect_image(ev, kind, path, arch, ref)
+            require(read_json(ev / f"{kind}.inspect.json") == read_json(native / f"{kind}.inspect.json"),
+                    f"{kind}: pulled and built inspections differ")
+            if kind == "runtime":
+                require((ev / "runtime-server.toml").read_bytes() == (native / "runtime-server.toml").read_bytes(),
+                        "pulled embedded server configuration differs")
+        case "image", [kind, image_digest, local_image, registry, pulled, transfer]:
+            image_info(ev, kind, image_digest, local_image, arch, registry, pulled, transfer)
         case "sbom", [kind]:
             path = ev / f"{kind}.cdx.json"
             doc = read_json(path)
