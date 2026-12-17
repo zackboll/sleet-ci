@@ -126,20 +126,13 @@ jobs:
         with:
           pattern: '*-${{ github.run_attempt }}'
           path: aggregate/
-      - name: Check all evidence and assemble builder and runtime OCI indexes
+      - name: Check all evidence and assemble builder and runtime manifest lists
         env:
           ATTEMPT: ${{ github.run_attempt }}
+          RESOLVE_RESULT: ${{ needs.resolve.result }}
           NATIVE_RESULT: ${{ needs.native.result }}
           SECURITY_RESULT: ${{ needs.security.result }}
-        run: |
-          mkdir -p verdict
-          for name in controller native-amd64 native-arm64 security; do
-            if [[ -d "aggregate/$name-$ATTEMPT" ]]; then
-              mv -- "aggregate/$name-$ATTEMPT" "aggregate/$name"
-            fi
-          done
-          python3 scripts/verdict.py aggregate verdict 2>&1 | tee verdict/verification.log
-          test "$NATIVE_RESULT" = success && test "$SECURITY_RESULT" = success
+        run: bash scripts/verify_campaign.sh
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

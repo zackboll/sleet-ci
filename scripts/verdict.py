@@ -1,17 +1,19 @@
 """Fail-closed evidence aggregation and inspection of OCI manifest indexes."""
 
 import argparse
+from collections import Counter
+import json
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
 from native_evidence import NATIVE
+from image_content import INDEX_MEDIA, MANIFEST_MEDIA
+from security_evidence import scan_gate
 from provenance import (GITHUB, GITLAB, HARNESS_INDEX, HARNESS_PLATFORMS, INITIAL, SCHEMA_FILES,
                         SCHEMA_REF, campaign_context, digest, read_json, require, sha, write_json)
 
 MACHINES = {"amd64": ("x86_64", "X64"), "arm64": ("aarch64", "ARM64")}
-SECURITY = {"sast", "iac", "compose", "secrets", "tracked_unchanged"}
-INDEX_MEDIA = "application/vnd.oci.image.index.v1+json"
-MANIFEST_MEDIA = "application/vnd.oci.image.manifest.v1+json"
+SECURITY = {"scan_gate", "iac", "compose", "tracked_unchanged"}
 
 
 def controller_check(ctl, campaign):
@@ -30,11 +32,13 @@ def controller_check(ctl, campaign):
             "wrong harness index or platform pins")
 
 
-def result_check(path, required):
+def result_check(path, required, raw=()):
     codes = {p.name: int(p.read_text()) for p in (path / "results").iterdir()}
-    require(required <= codes.keys(), f"{path.name}: missing results {sorted(required - codes.keys())}")
-    require(all((path / "logs" / f"{name}.log").is_file() for name in required), f"{path.name}: missing logs")
-    require(not any(codes.values()), f"{path.name}: failing results {[(k, v) for k, v in codes.items() if v]}")
+    expected = required | set(raw)
+    require(expected <= codes.keys(), f"{path.name}: missing results {sorted(expected - codes.keys())}")
+    require(all((path / "logs" / f"{name}.log").is_file() for name in expected), f"{path.name}: missing logs")
+    failures = [(k, v) for k, v in codes.items() if v and k not in raw]
+    require(not failures, f"{path.name}: failing results {failures}")
     return codes
 
 
@@ -42,22 +46,52 @@ def harness_check(path, arch):
     image = read_json(path / "harness.image.json")
     require(image["architecture"] == arch and image["digest"] == HARNESS_PLATFORMS[arch], "wrong harness image")
     validation = read_json(path / "validation.json")
+    inventory = variant_identities(read_json(path / "harness.inventory.json"))
+    require(len(inventory) == 8795 and inventory_hash(inventory) == VARIANT_INVENTORY,
+            "unexpected exhaustive inventory for the pinned harness and source configuration")
     meta = validation["meta"]
-    require(meta["tier"] == "exhaustive" and meta["target_url"] == "ws://sleet:9000", "not exhaustive real-broker evidence")
-    require(meta["total"] > 0 and meta["failed"] == 0 and meta["passed"] == meta["total"], "validation variants failed or empty")
+    report_meta(meta, len(inventory))
     variants = validation["results"]
-    require(len(variants) == meta["total"] and any(v["tier"] == "exhaustive" for v in variants)
-            and all(v["passed"] is True and v["actual"] in {"accept", "reject"} for v in variants)
-            and not read_json(path / "validation-failures.json")["results"], "exhaustive variants absent, skipped or failed")
+    require(variant_identities(variants) == inventory, "exhaustive variants absent, substituted or duplicated")
+    require(all(v["passed"] is True and v["actual"] == v["expected"] and
+                v["error_code"] == ("Invalid-Message" if v["expected"] == "reject" else None) for v in variants),
+            "exhaustive variant skipped or failed")
+    failures = read_json(path / "validation-failures.json")
+    report_meta(failures["meta"], 0)
+    require(failures["results"] == [], "exhaustive failure report is not empty")
     root = ET.parse(path / "junit.xml").getroot()
     suites = list(root.iter("testsuite"))
     counts = {key: sum(int(suite.get(key, 0)) for suite in suites) for key in ("tests", "failures", "errors", "skipped")}
     cases = list(root.iter("testcase"))
-    require(counts["tests"] >= 72 and counts["tests"] == len(cases)
+    identities = sorted((case.get("classname", ""), case.get("name", "")) for case in cases)
+    require(counts["tests"] == 72 == len(cases) and inventory_hash(identities) == CERT_INVENTORY
             and not any(counts[k] for k in ("failures", "errors", "skipped"))
             and not any(case.find(k) is not None for case in cases for k in ("failure", "error", "skipped")),
             f"incomplete or failing exhaustive JUnit evidence: {counts}")
-    return {**counts, "variants": meta["total"], "harness_digest": image["digest"]}
+    return {**counts, "variants": meta["total"], "variant_inventory_sha256": VARIANT_INVENTORY,
+            "cert_inventory_sha256": CERT_INVENTORY, "by_message_type": dict(Counter(v["message_type"] for v in variants)),
+            "harness_digest": image["digest"]}
+
+
+# Computed from the pinned image's unexecuted collection and MessageVariantFactory,
+# with the exact Sleet harness.yaml and UCI schema. The factory repeats some IDs;
+# compare multisets (not sets), and don't hash nondeterministic generated payloads.
+CERT_INVENTORY = "478ec1e73063d7091d01c91ee23fabacdc8306258059d559a1b3d2daac7894b8"
+VARIANT_INVENTORY = "6b905b698a042193a028916f271a973ba88834f5d02ca9f543292770f382e215"
+
+
+def inventory_hash(rows):
+    return digest(json.dumps(rows, separators=(",", ":")).encode())
+
+
+def variant_identities(rows):
+    return sorted(tuple(row[k] for k in ("variant_id", "message_type", "strategy", "tier", "expected")) for row in rows)
+
+
+def report_meta(meta, count):
+    require(meta["tier"] == "exhaustive" and meta["target_url"] == "ws://sleet:9000"
+            and meta["config"] == "/harness/config/sleet.yaml", "not exhaustive real-broker evidence")
+    require(meta["total"] == count == meta["passed"] and meta["failed"] == 0, "validation variants failed or incomplete")
 
 
 def image_descriptor(path, kind, arch):
@@ -76,6 +110,10 @@ def image_descriptor(path, kind, arch):
             and all(config[k] == v for k, v in plat.items()) and config["rootfs"]["diff_ids"] == inspection["RootFS"]["Layers"],
             "image config content mismatch")
     require(inspection["schema_files"] == SCHEMA_FILES and inspection["Architecture"] == arch, "image inspection mismatch")
+    require(read_json(path / f"{kind}.content.json") == {
+        "manifest_digest": content_digest, "pulled_digest": content_digest, "platform": arch,
+        "blobs": [{key: entry[key] for key in ("digest", "size")} for entry in [m["config"], *m["layers"]]],
+    }, "missing or mismatched child content verification")
     sha(inspection["release_sha256"], 64)
     cdx = path / f"{kind}.cdx.json"
     bom = read_json(cdx)
@@ -92,20 +130,19 @@ def manifest_index(descriptors):
     return {"schemaVersion": 2, "mediaType": INDEX_MEDIA, "manifests": descriptors}
 
 
-def verify(root, out, campaign):
+def verify(root, out, campaign, mandatory_jobs):
     ctl = read_json(root / "controller" / "controller.json")
     controller_check(ctl, campaign)
     require({p.name for p in root.glob("native-*") if p.is_dir()} == {f"native-{a}" for a in MACHINES}, "missing architecture")
     security = root / "security"
     require(read_json(security / "context.json") == ctl, "security source identity mismatch")
-    result_check(security, SECURITY)
-    require(not read_json(security / "secrets.json")["findings"], "secret findings")
-    for name in ("sast", "compose"):
-        report = read_json(security / f"{name}.json")
-        require(report["paths"]["scanned"] and not report["results"] and not report["errors"], f"incomplete or failing {name} scan")
+    result_check(security, SECURITY, ("sast_raw", "secrets_raw"))
+    security_disposition = scan_gate(security, ctl)
     require(any(r["Target"] == "Containerfile" for r in read_json(security / "iac.json")["Results"]), "Containerfile not scanned")
     descriptors = {"builder": [], "runtime": []}
-    verdict = {"campaign": ctl, "architecture": {}, "indexes": {}, "security": "passed"}
+    verdict = {"campaign": ctl, "architecture": {}, "indexes": {}, "security": security_disposition,
+               "disposition": "BLOCKED_MANIFEST_PARITY",
+               "manifest_scope": "Verified native child content; no shared pullable multi-platform index verified"}
     for arch, (machine, runner_arch) in MACHINES.items():
         path = root / f"native-{arch}"
         require(read_json(path / "context.json") == {"campaign": ctl, "architecture": arch, "host_machine": machine,
@@ -121,6 +158,8 @@ def verify(root, out, campaign):
         for kind in descriptors:
             descriptors[kind].append(image_descriptor(path, kind, arch))
         verdict["architecture"][arch] = {"result": "passed", "harness": harness, "audit": 0, "deny": 0}
+    require(mandatory_jobs == ["success", "success", "success"],
+            f"mandatory jobs did not all succeed: {mandatory_jobs}")
     for kind, entries in descriptors.items():
         index_file = out / f"{kind}.index.json"
         index = manifest_index(entries)
@@ -135,8 +174,11 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("artifacts", type=Path)
     cli.add_argument("output", type=Path)
+    cli.add_argument("mandatory_jobs", nargs=3, metavar="JOB_RESULT")
     args = cli.parse_args()
-    print(verify(args.artifacts, args.output, campaign_context()))
+    evidence = verify(args.artifacts, args.output, campaign_context(), args.mandatory_jobs)
+    print(evidence)
+    raise SystemExit(evidence["disposition"])
 
 
 if __name__ == "__main__":

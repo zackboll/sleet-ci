@@ -8,16 +8,18 @@ import re
 import subprocess
 import tomllib
 
+from image_content import MANIFEST_MEDIA, verify_blobs
 from provenance import (HARNESS_PLATFORMS, HARNESS_TAG, SCHEMA_FILES, SCHEMA_REF,
                         SCHEMA_REPO, SCHEMA_VERSION, digest, read_json, require, sha, write_json)
 
 MAIN = "UCI_MessageDefinitions_v2_5_0.xsd"
 XS_PATH = f"/opt/sleet/spec/{SCHEMA_VERSION}/{MAIN}"
-VALIDATION = frozenset("builder_tools fmt clippy doc generator build test gate audit deny advisory_db licenses "
+HEALTH_TEST = ["CMD-SHELL", "sleet --health-check || exit 1"]
+VALIDATION = frozenset("builder_environment builder_tools fmt clippy doc generator build test gate audit deny advisory_db licenses "
                        "license_artifact all_features_clippy all_features_test".split())
 NATIVE = VALIDATION | frozenset("native source_contract builder_build validate tracked_unchanged runtime_build "
-                               "health_negative builder_transport runtime_transport builder_manifest runtime_manifest "
-                               "builder_sbom runtime_sbom container_scan harness_image broker_start readiness "
+                               "runtime_inspect health_negative builder_transport runtime_transport builder_manifest runtime_manifest "
+                               "builder_sbom runtime_sbom container_scan harness_image harness_inventory broker_start readiness "
                                "preflight exhaustive final_source".split())
 
 
@@ -25,7 +27,7 @@ def podman(*args):
     return subprocess.check_output(["podman", *args], timeout=60)
 
 
-def image_info(ev, kind, image_digest, local_image, arch):
+def image_info(ev, kind, image_digest, local_image, arch, registry, pulled_path):
     manifest_file = ev / f"{kind}.manifest.json"
     config_file = ev / f"{kind}.config.json"
     manifest = read_json(manifest_file)
@@ -35,14 +37,34 @@ def image_info(ev, kind, image_digest, local_image, arch):
     require(image_digest == "sha256:" + digest(manifest_file.read_bytes()), "transport manifest digest mismatch")
     require(manifest["config"]["digest"] == "sha256:" + digest(config_file.read_bytes()), "transport config digest mismatch")
     require(config["architecture"] == arch and config["os"] == "linux", "wrong manifest architecture/OS")
-    # OCI transport may change the config serialization (e.g. stripping Docker's health metadata).
-    # The uncompressed content identity must still be exactly that of the inspected local image.
-    local_layers = read_json(ev / f"{kind}.inspect.json")["RootFS"]["Layers"]
+    require(manifest["mediaType"] == MANIFEST_MEDIA, "unexpected transport serialization")
+    local = read_json(ev / f"{kind}.inspect.json")
+    local_layers = local["RootFS"]["Layers"]
     require(local_layers == config["rootfs"]["diff_ids"], "registry image filesystem differs from local image")
+    pulled, = read_json(pulled_path)
+    require(pulled["Digest"] == image_digest and pulled["Architecture"] == arch and pulled["Os"] == "linux"
+            and pulled["RootFS"]["Layers"] == local_layers, "pulled child identity mismatch")
+    if kind == "runtime":
+        require(config["config"]["Healthcheck"]["Test"] == healthcheck(pulled)["Test"] == HEALTH_TEST,
+                "runtime healthcheck lost in transport")
+        for field in ("User", "Entrypoint", "WorkingDir", "Labels"):
+            require(pulled["Config"][field] == local["config"][field], f"runtime {field} changed in transport")
+    write_json(ev / f"{kind}.content.json", {"manifest_digest": image_digest, "platform": arch,
+               "pulled_digest": pulled["Digest"], "blobs": verify_blobs(registry, manifest)})
     write_json(ev / f"{kind}.image.json", {
         "digest": image_digest, "local_id": local_id, "mediaType": manifest["mediaType"],
         "size": manifest_file.stat().st_size, "platform": {"architecture": arch, "os": "linux"},
     })
+
+
+def healthcheck(info):
+    # Podman image inspect exposes Docker health metadata at the top level;
+    # Docker-style and raw config representations nest it under Config.
+    candidates = [obj[key] for obj in (info, info["Config"]) for key in ("Healthcheck", "HealthCheck")
+                  if key in obj and obj[key] is not None]
+    require(candidates and all(isinstance(h, dict) and h.get("Test") == HEALTH_TEST for h in candidates),
+            "runtime healthcheck absent, incorrect or conflicting")
+    return candidates[0]
 
 
 def inspect_image(ev, kind, path, arch):
@@ -60,7 +82,7 @@ def inspect_image(ev, kind, path, arch):
         for key, value in {"schema_version": SCHEMA_VERSION, "schema_filename": MAIN, "repo": SCHEMA_REPO,
                            "ref": SCHEMA_REF}.items():
             require(labels.get(f"org.sleet.uci.{key}") == value, f"incorrect runtime schema label {key}")
-        require(config["Healthcheck"]["Test"] == ["CMD-SHELL", "sleet --health-check || exit 1"], "runtime healthcheck mismatch")
+        config = config | {"Healthcheck": healthcheck(info)}
         contents = podman("run", "--rm", "--network", "none", "--entrypoint", "/bin/cat", ref,
                           "/opt/sleet/config/server.toml")
         cfg = tomllib.loads(contents.decode())
@@ -123,8 +145,8 @@ def main():
             source_contract(Path(source))
         case "inspect", [kind, path]:
             inspect_image(ev, kind, path, arch)
-        case "image", [kind, image_digest, local_image]:
-            image_info(ev, kind, image_digest, local_image, arch)
+        case "image", [kind, image_digest, local_image, registry, pulled]:
+            image_info(ev, kind, image_digest, local_image, arch, registry, pulled)
         case "sbom", [kind]:
             path = ev / f"{kind}.cdx.json"
             doc = read_json(path)

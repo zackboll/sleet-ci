@@ -12,6 +12,11 @@ import xml.etree.ElementTree as ET
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import provenance as p
 import verdict as v
+from image_content import verify_blobs
+from native_evidence import HEALTH_TEST, healthcheck
+from security_evidence import SAST, SECRET
+
+REPO = Path(__file__).resolve().parents[1]
 
 
 class ControllerTests(unittest.TestCase):
@@ -63,11 +68,12 @@ class EvidenceTests(unittest.TestCase):
         }
         p.write_json(self.root / "controller/controller.json", self.ctl)
         sec = self.root / "security"
-        self.result_files(sec, v.SECURITY)
+        self.result_files(sec, v.SECURITY | {"sast_raw", "secrets_raw"})
         p.write_json(sec / "context.json", self.ctl)
         p.write_json(sec / "secrets.json", {"findings": []})
         for name in ("sast", "compose"):
             p.write_json(sec / f"{name}.json", {"paths": {"scanned": ["fixture"]}, "results": [], "errors": []})
+        p.write_json(sec / "scan-targets.json", {"sast": ["fixture"], "compose": ["fixture"]})
         p.write_json(sec / "iac.json", {"Results": [{"Target": "Containerfile"}]})
         for arch, (machine, github_arch) in v.MACHINES.items():
             fixture = self.root / f"native-{arch}"
@@ -75,13 +81,22 @@ class EvidenceTests(unittest.TestCase):
             p.write_json(fixture / "context.json", {"campaign": self.ctl, "architecture": arch,
                          "host_machine": machine, "runner_os": "Linux", "runner_arch": github_arch})
             p.write_json(fixture / "harness.image.json", {"digest": p.HARNESS_PLATFORMS[arch], "architecture": arch})
-            p.write_json(fixture / "validation.json", {"meta": {"tier": "exhaustive", "target_url": "ws://sleet:9000",
-                         "total": 1, "passed": 1, "failed": 0}, "results": [{"tier": "exhaustive", "passed": True, "actual": "accept"}]})
-            p.write_json(fixture / "validation-failures.json", {"results": []})
+            meta = {"tier": "exhaustive", "target_url": "ws://sleet:9000", "config": "/harness/config/sleet.yaml", "failed": 0}
+            rows = [{"variant_id": f"type:strategy:{i}", "message_type": "type", "strategy": "strategy",
+                     "tier": "exhaustive", "expected": "accept"} for i in range(8795)]
+            p.write_json(fixture / "harness.inventory.json", rows)
+            p.write_json(fixture / "validation.json", {"meta": meta | {"total": 8795, "passed": 8795},
+                         "results": [row | {"passed": True, "actual": "accept", "error_code": None} for row in rows]})
+            p.write_json(fixture / "validation-failures.json", {"meta": meta | {"total": 0, "passed": 0}, "results": []})
             suite = ET.Element("testsuite", tests="72", failures="0", errors="0", skipped="0")
             for i in range(72):
-                ET.SubElement(suite, "testcase", name=f"case-{i}")
+                ET.SubElement(suite, "testcase", classname="tests.cert.test_fixture", name=f"case-{i}")
             ET.ElementTree(suite).write(fixture / "junit.xml")
+            for name, value in (("VARIANT_INVENTORY", v.inventory_hash(v.variant_identities(rows))),
+                                ("CERT_INVENTORY", v.inventory_hash(sorted((c.get("classname"), c.get("name")) for c in suite)))):
+                patcher = patch.object(v, name, value)
+                patcher.start()
+                self.addCleanup(patcher.stop)
             (fixture / "THIRD_PARTY_LICENSES.html").write_text("fixture license")
             (fixture / "logs/broker.log").write_text("fixture broker log")
             p.write_json(fixture / "trivy-db.json", {"VulnerabilityDB": {"UpdatedAt": "fixture"}})
@@ -106,9 +121,11 @@ class EvidenceTests(unittest.TestCase):
         manifest = root / f"{kind}.manifest.json"
         p.write_json(manifest, {"schemaVersion": 2, "mediaType": v.MANIFEST_MEDIA,
                      "config": {"digest": "sha256:" + p.digest(config.read_bytes()), "size": config.stat().st_size},
-                     "layers": [{"digest": layer}]})
+                      "layers": [{"digest": layer, "size": 1}]})
         image_digest = "sha256:" + p.digest(manifest.read_bytes())
         p.write_json(root / f"{kind}.image.json", {"digest": image_digest, "platform": plat, "size": manifest.stat().st_size})
+        p.write_json(root / f"{kind}.content.json", {"manifest_digest": image_digest, "platform": arch,
+                     "pulled_digest": image_digest, "blobs": [p.read_json(manifest)["config"], {"digest": layer, "size": 1}]})
         p.write_json(root / f"{kind}.inspect.json", {"Architecture": arch, "schema_files": p.SCHEMA_FILES,
                      "RootFS": {"Layers": [layer]}, "release_sha256": "c" * 64})
         cdx = root / f"{kind}.cdx.json"
@@ -116,13 +133,14 @@ class EvidenceTests(unittest.TestCase):
         p.write_json(root / f"{kind}.sbom.json", {"architecture": arch, "image_digest": image_digest,
                      "sha256": p.digest(cdx.read_bytes()), "components": 1})
 
-    def verify(self):
-        return v.verify(self.root, self.out, self.context)
+    def verify(self, statuses=None):
+        return v.verify(self.root, self.out, self.context, statuses or ["success"] * 3)
 
     def test_complete_case(self):
         result = self.verify()
         self.assertEqual(result["architecture"].keys(), v.MACHINES.keys())
         self.assertEqual(len(result["indexes"]["runtime"]["children"]), 2)
+        self.assertEqual(result["disposition"], "BLOCKED_MANIFEST_PARITY")
 
     def test_wrong_source_across_jobs(self):
         path = self.root / "native-arm64/context.json"
@@ -138,10 +156,10 @@ class EvidenceTests(unittest.TestCase):
             self.verify()
 
     def test_nonzero_audit_and_test_exits(self):
-        for name in ("audit", "deny", "test", "all_features_test"):
+        for name in ("validate", "builder_environment", "audit", "deny", "test", "all_features_test"):
             with self.subTest(check=name):
                 path = self.root / "native-arm64/results" / name
-                path.write_text("1")
+                path.write_text("126" if name == "validate" else "1")
                 with self.assertRaisesRegex(ValueError, f"failing results.*{name}"):
                     self.verify()
                 path.write_text("0")
@@ -172,3 +190,114 @@ class EvidenceTests(unittest.TestCase):
         root.write(path)
         with self.assertRaisesRegex(ValueError, "JUnit evidence"):
             self.verify()
+
+    def test_aggregate_count_does_not_hide_duplicate_variant(self):
+        path = self.root / "native-amd64/validation.json"
+        report = p.read_json(path)
+        report["results"][-1] = report["results"][0]
+        p.write_json(path, report)
+        with self.assertRaisesRegex(ValueError, "variants absent, substituted or duplicated"):
+            self.verify()
+
+    def test_aggregate_count_does_not_hide_replaced_junit_case(self):
+        path = self.root / "native-amd64/junit.xml"
+        root = ET.parse(path)
+        root.getroot()[0].set("name", root.getroot()[1].get("name"))
+        root.write(path)
+        with self.assertRaisesRegex(ValueError, "JUnit evidence"):
+            self.verify()
+
+    def test_unexpected_campaign(self):
+        for field, value in (("attempt", 2), ("run_id", 43), ("ci_commit", "e" * 40)):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "wrong CI run"):
+                v.verify(self.root, self.out, self.context | {field: value}, ["success"] * 3)
+
+    def test_mandatory_job_must_succeed(self):
+        for result in ("cancelled", "skipped", "failure"):
+            with self.subTest(result=result), self.assertRaisesRegex(ValueError, "mandatory jobs"):
+                self.verify(["success", result, "success"])
+        self.assertFalse((self.out / "verdict.json").exists())
+
+    def test_scanner_failure_and_missing_or_partial_scan(self):
+        sec = self.root / "security"
+        status = sec / "results/sast_raw"
+        status.write_text("2")
+        with self.assertRaisesRegex(ValueError, "scanner error"):
+            self.verify()
+        status.unlink()
+        with self.assertRaisesRegex(ValueError, "missing results"):
+            self.verify()
+        status.write_text("0")
+        report = sec / "sast.json"
+        original = p.read_json(report)
+        p.write_json(report, original | {"errors": [{"type": "PartialParsing"}]})
+        with self.assertRaisesRegex(ValueError, "partial parsing"):
+            self.verify()
+        p.write_json(report, original | {"paths": {"scanned": []}})
+        with self.assertRaisesRegex(ValueError, "missing or unexpected scanned paths"):
+            self.verify()
+
+    def test_only_exact_known_findings_are_review_candidates(self):
+        sec = self.root / "security"
+        report = p.read_json(sec / "sast.json")
+        check_id, file, start, start_col, end, end_col = SAST
+        finding = {"check_id": check_id, "path": file, "start": {"line": start, "col": start_col},
+                   "end": {"line": end, "col": end_col}}
+        p.write_json(sec / "sast.json", report | {"results": [finding]})
+        (sec / "results/sast_raw").write_text("1")
+        secret = dict(zip(("RuleID", "File", "StartLine", "EndLine", "Commit"), SECRET, strict=True))
+        p.write_json(sec / "secrets.json", {"findings": [secret]})
+        (sec / "results/secrets_raw").write_text("1")
+        self.assertEqual(self.verify()["security"]["dispositions_pending_independent_review"], ["sast", "secrets"])
+        p.write_json(sec / "secrets.json", {"findings": [secret, secret | {"Commit": "f" * 40}]})
+        with self.assertRaisesRegex(ValueError, "new, unrelated or duplicate findings"):
+            self.verify()
+
+    def test_child_content_evidence_mismatch(self):
+        path = self.root / "native-arm64/runtime.content.json"
+        p.write_json(path, p.read_json(path) | {"pulled_digest": "sha256:" + "f" * 64})
+        with self.assertRaisesRegex(ValueError, "mismatched child content"):
+            self.verify()
+
+
+class InfrastructureTests(unittest.TestCase):
+    def test_podman_healthcheck_representations(self):
+        for info in ({"Config": {}, "HealthCheck": {"Test": HEALTH_TEST}},
+                     {"Config": {}, "Healthcheck": {"Test": HEALTH_TEST}},
+                     {"Config": {"Healthcheck": {"Test": HEALTH_TEST}}}):
+            with self.subTest(info=info):
+                self.assertEqual(healthcheck(info)["Test"], HEALTH_TEST)
+
+    def test_healthcheck_absent_wrong_or_conflicting(self):
+        for info in ({"Config": {}}, {"Config": {}, "HealthCheck": {"Test": ["NONE"]}},
+                     {"Config": {"Healthcheck": {"Test": HEALTH_TEST}}, "HealthCheck": {"Test": ["NONE"]}}):
+            with self.subTest(info=info), self.assertRaisesRegex(ValueError, "healthcheck absent"):
+                healthcheck(info)
+
+    def test_workflow_verification_failure_survives_tee(self):
+        self.assertIn("run: bash scripts/verify_campaign.sh", (REPO / ".github/workflows/qualify.yml").read_text())
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            (work / "scripts").mkdir()
+            (work / "scripts/verdict.py").write_text("print('deliberate rejection')\nraise SystemExit(37)\n")
+            result = subprocess.run(["bash", REPO / "scripts/verify_campaign.sh"], cwd=work, capture_output=True,
+                                    env=os.environ | {"ATTEMPT": "1", "RESOLVE_RESULT": "success",
+                                                      "NATIVE_RESULT": "success", "SECURITY_RESULT": "success"})
+            self.assertEqual(result.returncode, 37)
+            self.assertIn("deliberate rejection", (work / "verdict/verification.log").read_text())
+
+    def test_content_blob_verification(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            value = p.digest(b"good")
+            entry = {"digest": "sha256:" + value, "size": 4}
+            manifest = {"config": entry, "layers": [entry]}
+            blob = root / "docker/registry/v2/blobs/sha256" / value[:2] / value / "data"
+            with self.assertRaisesRegex(ValueError, "missing or truncated blob"):
+                verify_blobs(root, manifest)
+            blob.parent.mkdir(parents=True)
+            blob.write_bytes(b"evil")
+            with self.assertRaisesRegex(ValueError, "blob digest mismatch"):
+                verify_blobs(root, manifest)
+            blob.write_bytes(b"good")
+            self.assertEqual(verify_blobs(root, manifest), [entry, entry])
