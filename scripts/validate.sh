@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -uo pipefail
+output=/evidence
+bad=0
+run() {
+    local name=$1 code=0
+    shift
+    printf '\n::group::%s (inside builder)\n' "$name"
+    "$@" 2>&1 | tee "$output/logs/$name.log" || code=${PIPESTATUS[0]}
+    printf '%s\n' "$code" > "$output/results/$name"
+    printf 'exit=%s\n::endgroup::\n' "$code"
+    if ((code != 0)); then bad=1; fi
+}
+versions() {
+    git --version && make --version && python3 --version && rustc -Vv && cargo -V && \
+        cargo fmt --version && cargo clippy --version && cargo audit --version && cargo deny --version && cargo about --version && \
+        [[ $(rustc -V) == 'rustc 1.95.0 '* && $(cargo audit --version) == 'cargo-audit 0.22.1' && \
+           $(cargo deny --version) == 'cargo-deny 0.19.4' && $(cargo about --version) == 'cargo-about 0.9.0' ]]
+}
+audit_databases() {
+    local p found_audit=0 found_deny=0
+    for p in "$CARGO_HOME/advisory-db" "$CARGO_HOME"/advisory-dbs/*; do
+        if [[ -d $p/.git ]]; then
+            printf '%s ' "$p"
+            git -C "$p" remote get-url origin && git -C "$p" log -1 --format='%H %cI' || return 1
+            if [[ $p == "$CARGO_HOME/advisory-db" ]]; then found_audit=1; else found_deny=1; fi
+        fi
+    done
+    [[ $found_audit == 1 && $found_deny == 1 ]]
+}
+run builder_tools versions
+run fmt cargo fmt --all -- --check
+run clippy cargo clippy --locked --workspace --all-targets -- -D warnings
+run doc cargo doc --locked --workspace --no-deps --document-private-items
+run generator python3 scripts/generate_uci_types.py --schema "$SLEET_SCHEMA_PATH" --self-test
+run build cargo build --locked --workspace
+run test cargo test --locked --workspace
+run gate make gate CONTAINER=0
+# Direct exits are authoritative, irrespective of Makefile's || true.
+run audit cargo audit
+run deny cargo deny check --config .cargo/deny.toml
+run advisory_db audit_databases
+run licenses make licenses CONTAINER=0
+run license_artifact bash -c 'test -s THIRD_PARTY_LICENSES.html && cp THIRD_PARTY_LICENSES.html /evidence/'
+run all_features_clippy cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+run all_features_test cargo test --locked --workspace --all-features
+exit "$bad"

@@ -1,0 +1,10 @@
+rules:
+  - id: sleet-compose-unsafe-container-options
+    languages: [generic]
+    severity: ERROR
+    message: Review the flagged Compose setting; it bypasses container isolation.
+    paths:
+      include:
+        - "**/compose*.yaml"
+        - "**/compose*.yml"
+    pattern-regex: '(?im)^\s*(?:privileged:\s*true\b|(?:network_mode|pid|ipc):\s*["\x27]?host\b|[-]\s*["\x27]?[^\r\n#]*?/var/run/docker\.sock\b)'

@@ -1,0 +1,155 @@
+"""Check image properties and produce architecture-scoped qualification evidence."""
+
+import argparse
+import os
+from pathlib import Path
+import platform
+import re
+import subprocess
+import tomllib
+
+from provenance import (HARNESS_PLATFORMS, HARNESS_TAG, SCHEMA_FILES, SCHEMA_REF,
+                        SCHEMA_REPO, SCHEMA_VERSION, digest, read_json, require, sha, write_json)
+
+MAIN = "UCI_MessageDefinitions_v2_5_0.xsd"
+XS_PATH = f"/opt/sleet/spec/{SCHEMA_VERSION}/{MAIN}"
+VALIDATION = frozenset("builder_tools fmt clippy doc generator build test gate audit deny advisory_db licenses "
+                       "license_artifact all_features_clippy all_features_test".split())
+NATIVE = VALIDATION | frozenset("native source_contract builder_build validate tracked_unchanged runtime_build "
+                               "health_negative builder_transport runtime_transport builder_manifest runtime_manifest "
+                               "builder_sbom runtime_sbom container_scan harness_image broker_start readiness "
+                               "preflight exhaustive final_source".split())
+
+
+def podman(*args):
+    return subprocess.check_output(["podman", *args], timeout=60)
+
+
+def image_info(ev, kind, image_digest, local_image, arch):
+    manifest_file = ev / f"{kind}.manifest.json"
+    config_file = ev / f"{kind}.config.json"
+    manifest = read_json(manifest_file)
+    config = read_json(config_file)
+    local_id = podman("image", "inspect", "--format", "{{.Id}}", local_image).decode().strip()
+    local_id = "sha256:" + sha(local_id.removeprefix("sha256:"), 64)
+    require(image_digest == "sha256:" + digest(manifest_file.read_bytes()), "transport manifest digest mismatch")
+    require(manifest["config"]["digest"] == "sha256:" + digest(config_file.read_bytes()), "transport config digest mismatch")
+    require(config["architecture"] == arch and config["os"] == "linux", "wrong manifest architecture/OS")
+    # OCI transport may change the config serialization (e.g. stripping Docker's health metadata).
+    # The uncompressed content identity must still be exactly that of the inspected local image.
+    local_layers = read_json(ev / f"{kind}.inspect.json")["RootFS"]["Layers"]
+    require(local_layers == config["rootfs"]["diff_ids"], "registry image filesystem differs from local image")
+    write_json(ev / f"{kind}.image.json", {
+        "digest": image_digest, "local_id": local_id, "mediaType": manifest["mediaType"],
+        "size": manifest_file.stat().st_size, "platform": {"architecture": arch, "os": "linux"},
+    })
+
+
+def inspect_image(ev, kind, path, arch):
+    info, = read_json(path)
+    require(info["Architecture"] == arch and info["Os"] == "linux", f"wrong {kind} local image platform")
+    ref = f"localhost/sleet-ci/{kind}:qualified"
+    workdir = "/build" if kind == "builder" else "/opt/sleet"
+    config = info["Config"]
+    require(config["WorkingDir"] == workdir, f"wrong {kind} workdir")
+    binary = f"{workdir}/target/release/sleet" if kind == "builder" else "/usr/local/bin/sleet"
+    paths = [binary, *(f"{workdir}/spec/{SCHEMA_VERSION}/{name}" for name in SCHEMA_FILES)]
+    if kind == "runtime":
+        require(config["User"] == "1000" and config["Entrypoint"] == ["sleet"], "runtime user/entrypoint mismatch")
+        labels = info.get("Labels") or config["Labels"]
+        for key, value in {"schema_version": SCHEMA_VERSION, "schema_filename": MAIN, "repo": SCHEMA_REPO,
+                           "ref": SCHEMA_REF}.items():
+            require(labels.get(f"org.sleet.uci.{key}") == value, f"incorrect runtime schema label {key}")
+        require(config["Healthcheck"]["Test"] == ["CMD-SHELL", "sleet --health-check || exit 1"], "runtime healthcheck mismatch")
+        contents = podman("run", "--rm", "--network", "none", "--entrypoint", "/bin/cat", ref,
+                          "/opt/sleet/config/server.toml")
+        cfg = tomllib.loads(contents.decode())
+        require(cfg["schema_path"] == XS_PATH and cfg["schema_version"] == SCHEMA_VERSION
+                and cfg["services_dir"] == "./config/services.d" and cfg["bind_addr"] == "0.0.0.0:9000"
+                and cfg["metrics_bind_addr"] == "0.0.0.0:21312", "embedded runtime configuration mismatch")
+        (ev / "runtime-server.toml").write_bytes(contents)
+    else:
+        # The builder's COPY instructions don't include those root governance/Make files.
+        podman("run", "--rm", "--network", "none", "--entrypoint", "/bin/sh", ref, "-ec",
+               "test ! -e /build/Makefile && test ! -e /build/INTENT.md && test ! -e /build/CONTRIBUTING.md")
+    hashes = checksums(podman("run", "--rm", "--network", "none", "--entrypoint", "/usr/bin/sha256sum", ref,
+                              *paths).decode())
+    require({name: hashes[name] for name in SCHEMA_FILES} == SCHEMA_FILES, f"{kind} embedded schema mismatch")
+    if kind == "runtime":
+        require(hashes["sleet"] == read_json(ev / "builder.inspect.json")["release_sha256"],
+                "runtime executable differs from qualified builder output")
+    write_json(ev / f"{kind}.inspect.json", {key: info[key] for key in ("Id", "Architecture", "Os", "RootFS")}
+               | {"config": config, "release_sha256": hashes["sleet"], "schema_files": SCHEMA_FILES})
+
+
+def checksums(text):
+    return {Path(path).name: sha(value, 64) for value, path in (line.split(maxsplit=1) for line in text.splitlines())}
+
+
+def source_contract(source):
+    rust = tomllib.loads((source / "rust-toolchain.toml").read_text())["toolchain"]
+    recipe = (source / "Containerfile").read_text()
+    makefile = (source / "Makefile").read_text()
+    require(rust["channel"] == "1.95.0" and {"rustfmt", "clippy"} <= set(rust["components"]), "source Rust pin changed")
+    for pin in ("cargo-audit --version 0.22.1 --locked", "cargo-deny --version 0.19.4 --locked",
+                "cargo-about --version 0.9.0 --locked --features cli", f"ARG UCI_REF={SCHEMA_REF}",
+                f"ARG UCI_SCHEMA_VERSION={SCHEMA_VERSION}"):
+        require(pin in recipe, f"source Containerfile pin changed: {pin}")
+    require(f"UCI_REF := {SCHEMA_REF}" in makefile and f"SPEC_VERSION ?= {SCHEMA_VERSION}" in makefile,
+            "source Makefile schema pins changed")
+    require(HARNESS_TAG in (source / ".gitlab-ci.yml").read_text(), "source harness pin changed")
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("controller", type=Path)
+    cli.add_argument("evidence", type=Path)
+    cli.add_argument("architecture", choices=tuple(HARNESS_PLATFORMS))
+    cli.add_argument("command")
+    cli.add_argument("args", nargs="*")
+    args = cli.parse_args()
+    ev, arch, ctl = args.evidence, args.architecture, read_json(args.controller)
+    match args.command, args.args:
+        case "init", []:
+            write_json(ev / "context.json", {"campaign": ctl, "architecture": arch,
+                       "host_machine": platform.machine(), "runner_os": os.environ["RUNNER_OS"],
+                       "runner_arch": os.environ["RUNNER_ARCH"]})
+        case "finish", []:
+            results = {p.name: int(p.read_text()) for p in (ev / "results").iterdir()}
+            write_json(ev / "results.json", results)
+            require(NATIVE <= results.keys(), f"missing results: {sorted(NATIVE - results.keys())}")
+            require(not any(results.values()), f"failed required results: {[(k, v) for k, v in results.items() if v]}")
+        case "source", [source]:
+            source_contract(Path(source))
+        case "inspect", [kind, path]:
+            inspect_image(ev, kind, path, arch)
+        case "image", [kind, image_digest, local_image]:
+            image_info(ev, kind, image_digest, local_image, arch)
+        case "sbom", [kind]:
+            path = ev / f"{kind}.cdx.json"
+            doc = read_json(path)
+            require(doc["bomFormat"] == "CycloneDX" and doc["specVersion"] == "1.6" and doc["components"],
+                    "expected a nonempty CycloneDX 1.6 inventory")
+            write_json(ev / f"{kind}.sbom.json", {"architecture": arch, "image_digest":
+                       read_json(ev / f"{kind}.image.json")["digest"], "sha256": digest(path.read_bytes()),
+                       "components": len(doc["components"])})
+        case "harness-digest", []:
+            print(ctl["harness"]["platforms"][arch])
+        case "harness", [path]:
+            info, = read_json(path)
+            require(info["Architecture"] == arch and info["Os"] == "linux" and info["Digest"] == HARNESS_PLATFORMS[arch],
+                    "wrong harness image platform or digest")
+            write_json(ev / "harness.image.json", {"digest": info["Digest"], "architecture": arch, "id": info["Id"]})
+        case "schema", [path]:
+            require(checksums(Path(path).read_text()) == SCHEMA_FILES, "harness schema mismatch")
+        case "harness-config", [source, destination]:
+            config = (Path(source) / "config/harness-server.toml").read_text()
+            config, count = re.subn(r"^schema_path\s*=.*$", f'schema_path = "{XS_PATH}"', config, flags=re.M)
+            require(count == 1, "expected exactly one temporary schema-path replacement")
+            Path(destination).write_text(config)
+        case _:
+            cli.error("unsupported operation or argument count")
+
+
+if __name__ == "__main__":
+    main()

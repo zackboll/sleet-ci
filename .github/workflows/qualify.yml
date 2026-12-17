@@ -1,0 +1,149 @@
+name: Qualify Sleet
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Full lowercase 40-character commit on both Sleet repositories
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sleet-full-qualification
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      commit: ${{ steps.resolve.outputs.commit }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Validate controller and evidence rules
+        run: make check
+      - id: resolve
+        name: Verify immutable source from GitHub and GitLab
+        env:
+          REQUESTED_SHA: ${{ inputs.source_sha }}
+        run: python3 scripts/provenance.py resolve controller/controller.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: controller-${{ github.run_attempt }}
+          path: controller/
+          if-no-files-found: error
+          retention-days: 14
+
+  native:
+    name: Native ${{ matrix.arch }}
+    needs: resolve
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: controller-${{ github.run_attempt }}
+          path: controller/
+      - name: Checkout resolved Sleet commit
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          repository: zackboll/sleet
+          ref: ${{ needs.resolve.outputs.commit }}
+          path: source
+          persist-credentials: false
+      - name: Build, validate, certify and scan
+        timeout-minutes: 165
+        env:
+          QUAL_ARCH: ${{ matrix.arch }}
+        run: bash scripts/native.sh
+      - name: Preserve native results, including failed checks
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: native-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 14
+
+  security:
+    name: SAST, IaC and secrets
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: controller-${{ github.run_attempt }}
+          path: controller/
+      - name: Checkout resolved Sleet commit and reachable history
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          repository: zackboll/sleet
+          ref: ${{ needs.resolve.outputs.commit }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+      - run: bash scripts/security.sh
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: security-${{ github.run_attempt }}
+          path: security-evidence/
+          if-no-files-found: error
+          retention-days: 14
+
+  verdict:
+    name: Verify and assemble qualification evidence
+    needs: [resolve, native, security]
+    if: ${{ !cancelled() && needs.resolve.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: '*-${{ github.run_attempt }}'
+          path: aggregate/
+      - name: Check all evidence and assemble builder and runtime OCI indexes
+        env:
+          ATTEMPT: ${{ github.run_attempt }}
+          NATIVE_RESULT: ${{ needs.native.result }}
+          SECURITY_RESULT: ${{ needs.security.result }}
+        run: |
+          mkdir -p verdict
+          for name in controller native-amd64 native-arm64 security; do
+            if [[ -d "aggregate/$name-$ATTEMPT" ]]; then
+              mv -- "aggregate/$name-$ATTEMPT" "aggregate/$name"
+            fi
+          done
+          python3 scripts/verdict.py aggregate verdict 2>&1 | tee verdict/verification.log
+          test "$NATIVE_RESULT" = success && test "$SECURITY_RESULT" = success
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: verdict-${{ github.run_attempt }}
+          path: verdict/
+          if-no-files-found: error
+          retention-days: 14
