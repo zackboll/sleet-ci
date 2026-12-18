@@ -18,12 +18,23 @@ from provenance import COMPANION, campaign_context, digest, publication_source, 
 ARCHES = ("amd64", "arm64")
 KINDS = ("builder", "runtime")
 REPOSITORY = "zackboll/sleet-ci"
+OWNER = "zackboll"
+PROBE = "setup-probe"
 TAG_LIMIT = 30
 
 
 def package(kind):
     require(kind in KINDS, "unknown qualification package")
-    return f"{REPOSITORY}-{kind}"
+    return f"{REPOSITORY}-qual-r4-{kind}"
+
+
+def package_path(kind):
+    return f"{REPOSITORY}-qual-r4-{PROBE}" if kind == PROBE else package(kind)
+
+
+def expected_package(kind):
+    return {"name": package_path(kind).split("/", 1)[1], "owner": OWNER,
+            "visibility": "private", "repository": REPOSITORY}
 
 
 def qualify_tag(ctl):
@@ -62,14 +73,18 @@ class SafeRedirect(HTTPRedirectHandler):
 class Registry:
     origin = "https://ghcr.io"
 
-    def __init__(self, kind, write=False):
-        self.repo = package(kind)
+    def __init__(self, kind, write=False, anonymous=False):
+        require(not (anonymous and write), "anonymous registry writes are not permitted")
+        self.repo = package_path(kind)
         self.opener = build_opener(SafeRedirect())
-        token = os.environ["GHCR_TOKEN"]
         scope = f"repository:{self.repo}:pull" + (",push" if write else "")
-        auth = base64.b64encode(f"{os.environ['GITHUB_ACTOR']}:{token}".encode()).decode()
+        headers = {}
+        if not anonymous:
+            token = os.environ["GHCR_TOKEN"]
+            auth = base64.b64encode(f"{os.environ['GITHUB_ACTOR']}:{token}".encode()).decode()
+            headers["Authorization"] = f"Basic {auth}"
         url = f"{self.origin}/token?{urlencode({'service': 'ghcr.io', 'scope': scope})}"
-        with urlopen(Request(url, headers={"Authorization": f"Basic {auth}"}), timeout=45) as response:
+        with urlopen(Request(url, headers=headers), timeout=45) as response:
             self.bearer = json.load(response)["token"]
 
     def request(self, endpoint, method="GET", data=None, *, accept=None, content_type=None, size=None):
@@ -147,26 +162,41 @@ def assemble(children):
 
 
 def verify_package(kind):
-    name = package(kind).split("/", 1)[1]
+    expected = expected_package(kind)
+    name = expected["name"]
     env = {**os.environ, "GH_TOKEN": os.environ["GHCR_TOKEN"]}
-    for endpoint in (f"/users/zackboll/packages/container/{name}", f"/user/packages/container/{name}"):
+    for endpoint in (f"/users/{OWNER}/packages/container/{name}", f"/user/packages/container/{name}"):
         response = subprocess.run(["gh", "api", endpoint], env=env, capture_output=True, timeout=60)
         if response.returncode == 0:
             document = json.loads(response.stdout)
-            require(document["name"] == name and document["visibility"] == "private"
-                    and document["repository"]["full_name"] == REPOSITORY, "unexpected GHCR package visibility or repository")
-            return {"name": name, "visibility": "private", "repository": REPOSITORY}
-    raise ValueError("package metadata not accessible to companion GITHUB_TOKEN")
+            return check_package_metadata(kind, document)
+    raise ValueError(f"{name}: package metadata not accessible to companion GITHUB_TOKEN (missing or access denied)")
+
+
+def check_package_metadata(kind, document):
+    expected = expected_package(kind)
+    actual = {"name": document.get("name"), "visibility": document.get("visibility"),
+              "owner": (document.get("owner") or {}).get("login"),
+              "repository": (document.get("repository") or {}).get("full_name")}
+    for key, value in expected.items():
+        observed = actual[key] if key == "visibility" and actual[key] in ("public", "private", "internal") else "missing or unexpected"
+        require(actual[key] == value, f"{expected['name']}: expected package {key} {value}; got {observed}")
+    return expected
 
 
 def publish(ctl, native, transfer, out):
     publication_source(ctl)
     tag = qualify_tag(ctl)
     report = {}
+    # No first-publish fallback: verify BOTH destinations before any write.
+    metadata = {kind: verify_package(kind) for kind in KINDS}
+    registries = {kind: Registry(kind, write=True) for kind in KINDS}
+    for kind, registry in registries.items():
+        require(registry.check_new_tags(tag, *(f"{tag}-{a}" for a in ARCHES)),
+                f"{package(kind)}: qualification package is not provisioned")
     for kind in KINDS:
-        registry = Registry(kind, write=True)
-        if registry.check_new_tags(tag, *(f"{tag}-{a}" for a in ARCHES)):
-            verify_package(kind)
+        registry = registries[kind]
+        require(verify_package(kind) == metadata[kind], f"{package(kind)}: package changed before publication")
         children = []
         for arch in ARCHES:
             path = native / f"native-{arch}-{ctl['attempt']}"
@@ -190,6 +220,7 @@ def pull(ctl, arch, native, shared, out):
     require(report["campaign"] == ctl, "publication campaign mismatch")
     for kind in KINDS:
         info = report["images"][kind]
+        require(info["package"] == verify_package(kind), f"{package(kind)}: package identity changed before pull")
         image = f"ghcr.io/{package(kind)}@{info['digest']}"
         registry = Registry(kind)
         raw_index = registry.get_manifest(info["digest"], INDEX_MEDIA)

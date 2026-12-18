@@ -4,11 +4,11 @@ This public companion qualifies immutable Git commits from [the Sleet GitHub mir
 
 ## Run and recover
 
-Dispatch **Qualify Sleet** on the companion ref that contains the reviewed workflow (currently PR #1's `sleet-github-003r1`; use `main` only after it contains that workflow). Enter the exact reviewed, mirrored Sleet commit in `source_sha`, not a branch name. The workflow independently verifies the commit, tree, lockfile, parent and Containerfile on both hosts, checks the pinned UCI and harness, and hands the same source identity to both native runners and the scanner. See the [R3 source and runtime contract](docs/qualification-r3.md). All source checkouts are detached and use `persist-credentials: false`.
+Dispatch **Qualify Sleet** on the companion ref that contains the reviewed workflow (currently PR #1's `sleet-github-003r1`). Complete the [R4 private-package setup and standalone hosted preflight](docs/qualification-r4.md) on that revision before selecting `full`. The full run rechecks private package identity and access before starting builds. Enter the exact reviewed, mirrored Sleet commit in `source_sha`, not a branch name. The workflow independently verifies the commit, tree, lockfile, parent and Containerfile on both hosts, checks the pinned UCI and harness, and hands the same source identity to both native runners and the scanner. See the [R3 source and runtime contract](docs/qualification-r3.md). All source checkouts are detached and use `persist-credentials: false`.
 
 ```sh
 gh workflow run qualify.yml --repo zackboll/sleet-ci --ref sleet-github-003r1 \
-  -f source_sha=bb69f424c466a1f4fb2280e1bd8d6970d7ff2436
+  -f mode=full -f source_sha=bb69f424c466a1f4fb2280e1bd8d6970d7ff2436
 gh run list --repo zackboll/sleet-ci --workflow qualify.yml --limit 5
 gh run watch RUN_ID --repo zackboll/sleet-ci --exit-status
 gh run download RUN_ID --repo zackboll/sleet-ci --dir "$HOME/sleet-github-003-evidence/RUN_ID"
@@ -18,7 +18,7 @@ Retry via a fresh manual dispatch, or **Re-run all jobs** for the same companion
 
 ## Jobs and requirement crosswalk
 
-See [crosswalk](docs/crosswalk.md) and [003R2 transport and access](docs/qualification-r2.md). `resolve` establishes source, schema and harness pins. The `native` jobs build, validate, scan and inventory both images on each architecture. A separate job publishes exact native child bytes and manifest lists to dedicated private GHCR packages. Fresh `pull` jobs verify normal native selection and run real health checks and exhaustive LA-CAL on the pulled runtime. `security` runs source/IaC/secret checks. `verdict` requires successful evidence from every stage for the same campaign.
+See [crosswalk](docs/crosswalk.md) and [003R2 transport and access](docs/qualification-r2.md). `package_preflight` checks the pre-provisioned private destinations with a read-only Actions token. `resolve` establishes source, schema and harness pins. The `native` jobs build, validate, scan and inventory both images on each architecture. A separate job publishes exact native child bytes and manifest lists to dedicated private GHCR packages. Fresh `pull` jobs verify normal native selection and run real health checks and exhaustive LA-CAL on the pulled runtime. `security` runs source/IaC/secret checks. `verdict` requires successful evidence from every stage for the same campaign, including `package-preflight-ATTEMPT`.
 
 Local CI development: `make check` runs unit tests, Bash syntax validation and checksum-pinned actionlint. It needs Python 3.11+, Git, GNU Make, Bash, and HTTPS access to tool release assets. A workstation Rust toolchain is not required. No local campaign is run by `make check`.
 

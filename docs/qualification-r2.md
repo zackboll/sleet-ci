@@ -1,5 +1,7 @@
 # Shared Sleet qualification storage
 
+Historical R2 design. R4 supersedes the package allowlist and first-publish procedure below; see [private package setup](qualification-r4.md). The old builder package is public and must not receive additional content.
+
 Scope: Sleet `53393423af7078000b07176a24bf4b838fbe8e48`, tree `20fc993bd5860c53c5cc1edd2063c6a3ac2bdd60`, lock SHA-256 `be57e8d7934fced9cc04ebc9c34c0bdd525e18b597d44d9b012ce8d789e08437`. No automatic dispatch or production publication.
 
 ## R1 reconciliation and review

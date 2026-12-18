@@ -3,10 +3,18 @@ name: Qualify Sleet
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: Lightweight GHCR setup/verification or full Sleet qualification
+        type: choice
+        default: verify-packages
+        options:
+          - verify-packages
+          - reproduce-package-creation
+          - seed-packages
+          - full
       source_sha:
-        description: Exact reviewed Sleet maintenance commit (full lowercase SHA)
+        description: Exact reviewed Sleet maintenance commit (required for full only)
         type: string
-        required: true
 
 permissions:
   contents: read
@@ -16,7 +24,71 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  package_setup:
+    name: Lightweight GHCR setup or write verification
+    if: ${{ github.repository == 'zackboll/sleet-ci' && github.event_name == 'workflow_dispatch' && inputs.mode != 'full' && inputs.source_sha == '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Check GHCR using only synthetic content
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -o pipefail
+          case "$MODE" in
+            reproduce-package-creation) operation=reproduce ;;
+            seed-packages) operation=seed ;;
+            verify-packages) operation=write ;;
+            *) exit 2 ;;
+          esac
+          mkdir -p package-setup
+          python3 scripts/package_setup.py "$operation" package-setup/setup.json 2>&1 | tee package-setup/setup.log
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: package-setup-${{ github.run_attempt }}
+          path: package-setup/
+          if-no-files-found: error
+          retention-days: 14
+
+  package_preflight:
+    name: Verify private GHCR packages with read-only Actions access
+    needs: package_setup
+    if: ${{ !cancelled() && github.repository == 'zackboll/sleet-ci' && github.event_name == 'workflow_dispatch' && ((inputs.mode == 'full' && inputs.source_sha != '') || (inputs.mode == 'verify-packages' && needs.package_setup.result == 'success')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Verify package metadata, read access and anonymous denial
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          mkdir -p package-preflight
+          python3 scripts/package_setup.py read package-preflight/preflight.json 2>&1 | tee package-preflight/preflight.log
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: package-preflight-${{ github.run_attempt }}
+          path: package-preflight/
+          if-no-files-found: error
+          retention-days: 14
+
   resolve:
+    needs: package_preflight
+    if: ${{ inputs.mode == 'full' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -219,7 +291,7 @@ jobs:
 
   verdict:
     name: Verify and assemble qualification evidence
-    needs: [resolve, native, security, publish, pull]
+    needs: [package_preflight, resolve, native, security, publish, pull]
     if: ${{ !cancelled() && needs.resolve.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -229,11 +301,12 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          pattern: '{controller,native-*,security,shared,pulled-*}-${{ github.run_attempt }}'
+          pattern: '{package-preflight,controller,native-*,security,shared,pulled-*}-${{ github.run_attempt }}'
           path: aggregate/
       - name: Check all evidence and assemble builder and runtime manifest lists
         env:
           ATTEMPT: ${{ github.run_attempt }}
+          PACKAGE_RESULT: ${{ needs.package_preflight.result }}
           RESOLVE_RESULT: ${{ needs.resolve.result }}
           NATIVE_RESULT: ${{ needs.native.result }}
           SECURITY_RESULT: ${{ needs.security.result }}

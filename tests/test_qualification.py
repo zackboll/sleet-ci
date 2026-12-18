@@ -13,10 +13,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import provenance as p
 import verdict as v
 from image_content import verify_blobs
+from package_setup import SETUP_TAG, fixture as setup_fixture
 from native_evidence import HEALTH_TEST, PULL, healthcheck
 from runtime_evidence import AFTER, BEFORE, FILES, GLIBC, MICRO_ENV, RPM_ARCH, rpm_report
 from security_evidence import SAST, SECRET
-from shared import KINDS, child_evidence, package, qualify_tag
+from shared import KINDS, child_evidence, expected_package, package, qualify_tag
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -74,6 +75,11 @@ class EvidenceTests(unittest.TestCase):
         self.root = Path(tmp.name)
         self.out = self.root / "verdict"
         self.context = {"companion_repository": p.COMPANION, "ci_commit": "1" * 40, "run_id": 42, "attempt": 1}
+        p.write_json(self.root / "package-preflight/preflight.json", {
+            "campaign": self.context, "operation": "read", "passed": True,
+            "packages": {kind: {"package": expected_package(kind), "tag": SETUP_TAG,
+                                "manifest": setup_fixture("amd64")[1]["digest"], "anonymous_denial": 403} for kind in KINDS},
+        })
         self.ctl = self.context | {
             "source_repository": p.GITHUB, "authoritative_repository": p.GITLAB, "source": p.MAINTENANCE,
             "remote_sources": {p.GITHUB: p.MAINTENANCE, p.GITLAB: p.MAINTENANCE}, "requested_ref": p.MAINTENANCE["commit"],
@@ -145,8 +151,7 @@ class EvidenceTests(unittest.TestCase):
             p.write_json(path, v.manifest_index(entries))
             identity = "sha256:" + p.digest(path.read_bytes())
             images[kind] = {"digest": identity, "children": entries, "repository": f"ghcr.io/{package(kind)}",
-                            "tag": qualify_tag(self.ctl), "package": {"name": package(kind).split("/", 1)[1],
-                            "repository": "zackboll/sleet-ci", "visibility": "private"}}
+                            "tag": qualify_tag(self.ctl), "package": expected_package(kind)}
             for arch in v.MACHINES:
                 selection = self.root / f"pulled-{arch}/{kind}.selection.json"
                 p.write_json(selection, p.read_json(selection) | {"index": identity})
@@ -207,7 +212,7 @@ class EvidenceTests(unittest.TestCase):
         p.write_json(path / "runtime-rpms.json", rpm_report(path, arch))
 
     def verify(self, statuses=None):
-        return v.verify(self.root, self.out, self.context, statuses or ["success"] * 5)
+        return v.verify(self.root, self.out, self.context, statuses or ["success"] * 6)
 
     def test_complete_case(self):
         result = self.verify()
@@ -327,12 +332,28 @@ class EvidenceTests(unittest.TestCase):
     def test_unexpected_campaign(self):
         for field, value in (("attempt", 2), ("run_id", 43), ("ci_commit", "e" * 40)):
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, "wrong CI run"):
-                v.verify(self.root, self.out, self.context | {field: value}, ["success"] * 5)
+                v.verify(self.root, self.out, self.context | {field: value}, ["success"] * 6)
 
     def test_mandatory_job_must_succeed(self):
         for result in ("cancelled", "skipped", "failure"):
             with self.subTest(result=result), self.assertRaisesRegex(ValueError, "mandatory jobs"):
-                self.verify(["success", result, "success", "success", "success"])
+                self.verify(["success", "success", result, "success", "success", "success"])
+
+    def test_missing_or_changed_package_preflight_rejected(self):
+        path = self.root / "package-preflight/preflight.json"
+        data = p.read_json(path)
+        path.unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.verify()
+        for change in ({"campaign": self.context | {"attempt": 2}}, {"passed": False},
+                       {"packages": {"builder": data["packages"]["builder"]}}):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "package preflight"):
+                p.write_json(path, data | change)
+                self.verify()
+        data["packages"]["builder"]["package"]["visibility"] = "public"
+        p.write_json(path, data)
+        with self.assertRaisesRegex(ValueError, "invalid package preflight"):
+            self.verify()
         self.assertFalse((self.out / "verdict.json").exists())
 
     def test_scanner_failure_and_missing_or_partial_scan(self):
@@ -447,7 +468,7 @@ class InfrastructureTests(unittest.TestCase):
             (work / "scripts").mkdir()
             (work / "scripts/verdict.py").write_text("print('deliberate rejection')\nraise SystemExit(37)\n")
             result = subprocess.run(["bash", REPO / "scripts/verify_campaign.sh"], cwd=work, capture_output=True,
-                                    env=os.environ | {"ATTEMPT": "1", "RESOLVE_RESULT": "success",
+                                    env=os.environ | {"ATTEMPT": "1", "PACKAGE_RESULT": "success", "RESOLVE_RESULT": "success",
                                       "NATIVE_RESULT": "success", "SECURITY_RESULT": "success",
                                       "PUBLISH_RESULT": "success", "PULL_RESULT": "success"})
             self.assertEqual(result.returncode, 37)

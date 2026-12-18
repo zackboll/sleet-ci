@@ -8,7 +8,8 @@ import xml.etree.ElementTree as ET
 
 from native_evidence import NATIVE, PULL, HEALTH_TEST, check_selected
 from image_content import INDEX_MEDIA, MANIFEST_MEDIA
-from shared import KINDS, child_evidence, package, qualify_tag
+from shared import KINDS, child_evidence, expected_package, package, qualify_tag
+from package_setup import check_preflight
 from security_evidence import scan_gate
 from provenance import (GITHUB, GITLAB, HARNESS_INDEX, HARNESS_PLATFORMS, SCHEMA_FILES,
                         SCHEMA_REF, campaign_context, digest, publication_source, read_json, require, sha, write_json)
@@ -146,7 +147,7 @@ def shared_check(root, ctl, descriptors):
         require(publication["images"][kind] == {
             "digest": "sha256:" + digest(path.read_bytes()), "repository": f"ghcr.io/{package(kind)}",
             "tag": qualify_tag(ctl), "children": children,
-            "package": {"name": package(kind).split("/", 1)[1], "visibility": "private", "repository": "zackboll/sleet-ci"},
+            "package": expected_package(kind),
         }, f"{kind}: shared publication identity mismatch")
     return publication["images"]
 
@@ -179,6 +180,8 @@ def pull_check(path, native, arch, ctx, indexes):
 def verify(root, out, campaign, mandatory_jobs):
     ctl = read_json(root / "controller" / "controller.json")
     controller_check(ctl, campaign)
+    preflight = read_json(root / "package-preflight/preflight.json")
+    check_preflight(preflight, campaign)
     require({p.name for p in root.glob("native-*") if p.is_dir()} == {f"native-{a}" for a in MACHINES}, "missing architecture")
     security = root / "security"
     require(read_json(security / "context.json") == ctl, "security source identity mismatch")
@@ -189,7 +192,7 @@ def verify(root, out, campaign, mandatory_jobs):
         item.get("Status") == "FAIL" for row in iac for item in (row.get("Misconfigurations") or [])), "incomplete or failed IaC scan")
     descriptors = {"builder": [], "runtime": []}
     context = {}
-    verdict = {"campaign": ctl, "architecture": {}, "security": security_disposition}
+    verdict = {"campaign": ctl, "architecture": {}, "security": security_disposition, "package_preflight": preflight}
     for arch, (machine, runner_arch) in MACHINES.items():
         path = root / f"native-{arch}"
         context[arch] = {"campaign": ctl, "architecture": arch, "host_machine": machine,
@@ -209,7 +212,7 @@ def verify(root, out, campaign, mandatory_jobs):
         verdict["architecture"][arch] = {"result": "passed", "audit": codes["audit"], "deny": codes["deny"],
                                         "runtime_rpms": rpms, "container_scan": codes["container_scan"],
                                         "sboms": {k: read_json(path / f"{k}.sbom.json") for k in KINDS}}
-    require(mandatory_jobs == ["success"] * 5,
+    require(mandatory_jobs == ["success"] * 6,
             f"mandatory jobs did not all succeed: {mandatory_jobs}")
     verdict["indexes"] = shared_check(root, ctl, descriptors)
     for arch in MACHINES:
@@ -226,7 +229,7 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("artifacts", type=Path)
     cli.add_argument("output", type=Path)
-    cli.add_argument("mandatory_jobs", nargs=5, metavar="JOB_RESULT")
+    cli.add_argument("mandatory_jobs", nargs=6, metavar="JOB_RESULT")
     args = cli.parse_args()
     evidence = verify(args.artifacts, args.output, campaign_context(), args.mandatory_jobs)
     print(evidence)
