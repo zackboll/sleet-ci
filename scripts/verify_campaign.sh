@@ -7,7 +7,9 @@ mkdir -p verdict
             mv -- "aggregate/$name-$ATTEMPT" "aggregate/$name"
         fi
     done
-    printf 'Mandatory jobs: package=%s resolve=%s native=%s security=%s publish=%s pull=%s\n' \
-        "${PACKAGE_RESULT:?}" "${RESOLVE_RESULT:?}" "${NATIVE_RESULT:?}" "${SECURITY_RESULT:?}" "${PUBLISH_RESULT:?}" "${PULL_RESULT:?}"
-    python3 scripts/verdict.py aggregate verdict "$PACKAGE_RESULT" "$RESOLVE_RESULT" "$NATIVE_RESULT" "$SECURITY_RESULT" "$PUBLISH_RESULT" "$PULL_RESULT"
+    statuses=("${PACKAGE_RESULT:-missing}" "${RESOLVE_RESULT:-missing}" "${NATIVE_RESULT:-missing}"
+              "${SECURITY_RESULT:-missing}" "${PUBLISH_RESULT:-missing}" "${PULL_RESULT:-missing}")
+    printf 'Mandatory jobs: package=%s resolve=%s native=%s security=%s publish=%s pull=%s\n' "${statuses[@]}"
+    python3 scripts/verdict.py aggregate verdict "${statuses[@]}" \
+        --standalone-run="${PACKAGE_PREFLIGHT_RUN:-}" --download-result="${DOWNLOAD_RESULT:-missing}"
 } 2>&1 | tee verdict/verification.log

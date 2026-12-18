@@ -15,7 +15,7 @@ import tempfile
 from urllib.error import HTTPError
 
 from image_content import INDEX_MEDIA, MANIFEST_MEDIA
-from provenance import COMPANION, campaign_context, require, write_json
+from provenance import COMPANION, MAINTENANCE, campaign_context, require, write_json
 from shared import (ARCHES, KINDS, OWNER, PROBE, REPOSITORY, Registry, assemble, expected_package,
                     manifest_identity, qualify_tag, verify_package)
 
@@ -171,27 +171,32 @@ def check_standalone(campaign, run, jobs):
             "require a successful standalone verify-packages attempt 1 at the exact companion revision")
 
 
+def preflight_run_id(raw, campaign):
+    require(re.fullmatch(r"[1-9][0-9]{0,19}", raw) and int(raw) < campaign["run_id"],
+            "full qualification requires an earlier standalone verify-packages run ID")
+    return int(raw)
+
+
 def standalone_run(campaign):
-    raw = os.environ.get("PACKAGE_PREFLIGHT_RUN", "")
-    require(re.fullmatch(r"[1-9][0-9]{0,19}", raw), "full qualification requires a standalone verify-packages run ID")
-    api = f"repos/{REPOSITORY}/actions/runs/{raw}"
+    run_id = preflight_run_id(os.environ.get("PACKAGE_PREFLIGHT_RUN", ""), campaign)
+    api = f"repos/{REPOSITORY}/actions/runs/{run_id}"
     env = os.environ | {"GH_TOKEN": os.environ["GHCR_TOKEN"]}
 
     def get(endpoint):
         return json.loads(subprocess.check_output(["gh", "api", endpoint], env=env, timeout=60))
 
     run = get(api)
-    require(run["id"] == int(raw), "wrong standalone verify-packages run identity")
+    require(run["id"] == run_id, "wrong standalone verify-packages run identity")
     jobs = get(f"{api}/attempts/1/jobs?per_page=100")
     require(jobs["total_count"] == len(jobs["jobs"]), "incomplete standalone job inventory")
     check_standalone(campaign, run, jobs["jobs"])
     return run["id"]
 
 
-def check_preflight(data, campaign):
+def check_preflight(data, campaign, expected_run):
     prior = data.get("standalone_run_id")
     require(data["campaign"] == campaign and data["operation"] == "read-full" and data["passed"] is True
-            and type(prior) is int and 0 < prior < campaign["run_id"],
+            and type(prior) is int and 0 < prior < campaign["run_id"] and prior == expected_run,
             "missing or mismatched package preflight campaign")
     packages = data["packages"]
     require(set(packages) == set(KINDS), "incomplete package preflight")
@@ -219,6 +224,8 @@ def main():
     data = {"campaign": campaign, "operation": args.operation, "packages": {}, "passed": False}
     try:
         if args.operation == "read-full":
+            require(os.environ.get("REQUESTED_SHA") == MAINTENANCE["commit"],
+                    "full qualification requires the reviewed maintenance commit in source_sha")
             data["standalone_run_id"] = standalone_run(campaign)
         operations[args.operation](campaign, data["packages"])
         data["passed"] = True

@@ -1,9 +1,12 @@
 import gzip
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tarfile
+import tempfile
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -12,6 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import package_setup as setup
 import provenance
 import shared
+
+REPO = Path(__file__).resolve().parents[1]
 
 
 class PackageSetupTests(unittest.TestCase):
@@ -107,3 +112,22 @@ class PackageSetupTests(unittest.TestCase):
                 setup.check_standalone(campaign, run | change, jobs)
         with self.assertRaisesRegex(ValueError, "successful standalone"):
             setup.check_standalone(campaign, run, jobs[:1])
+
+    def test_malformed_full_dispatch_fails_before_registry_or_api_calls(self):
+        source = provenance.MAINTENANCE["commit"]
+        invalid = (("", "41"), ("bugfixes", "41"), ("a" * 40, "41"),
+                   (source, ""), (source, "041"), (source, "42"), (source, "41\n"))
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory) / "report.json"
+            for sha, preflight in invalid:
+                with self.subTest(sha=sha, preflight=preflight):
+                    result = subprocess.run([sys.executable, REPO / "scripts/package_setup.py", "read-full", report],
+                                            capture_output=True, text=True, env=os.environ | {
+                                                "GITHUB_REPOSITORY": shared.REPOSITORY, "GITHUB_SHA": "1" * 40,
+                                                "GITHUB_RUN_ID": "42", "GITHUB_RUN_ATTEMPT": "1",
+                                                "REQUESTED_SHA": sha, "PACKAGE_PREFLIGHT_RUN": preflight,
+                                            })
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("full qualification requires", result.stderr)
+                    self.assertFalse(provenance.read_json(report)["passed"])
+                    self.assertNotIn("standalone_run_id", provenance.read_json(report))

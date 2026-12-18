@@ -59,10 +59,37 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  package_preflight:
+  standalone_read:
     name: Verify private GHCR packages with read-only Actions access
     needs: package_setup
-    if: ${{ !cancelled() && github.repository == 'zackboll/sleet-ci' && github.event_name == 'workflow_dispatch' && ((inputs.mode == 'full' && inputs.source_sha != '') || (inputs.mode == 'verify-packages' && needs.package_setup.result == 'success')) }}
+    if: ${{ github.repository == 'zackboll/sleet-ci' && github.event_name == 'workflow_dispatch' && inputs.mode == 'verify-packages' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Verify package metadata, read access and anonymous denial
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          mkdir -p package-preflight
+          python3 scripts/package_setup.py read package-preflight/preflight.json 2>&1 | tee package-preflight/preflight.log
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: package-preflight-${{ github.run_attempt }}
+          path: package-preflight/
+          if-no-files-found: error
+          retention-days: 14
+
+  package_preflight:
+    name: Verify private GHCR packages for full qualification
+    if: ${{ github.repository == 'zackboll/sleet-ci' && github.event_name == 'workflow_dispatch' && inputs.mode == 'full' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -73,17 +100,15 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           persist-credentials: false
-      - name: Verify package metadata, read access and anonymous denial
+      - name: Validate full inputs and verify private package access
         env:
           GHCR_TOKEN: ${{ github.token }}
-          MODE: ${{ inputs.mode }}
+          REQUESTED_SHA: ${{ inputs.source_sha }}
           PACKAGE_PREFLIGHT_RUN: ${{ inputs.package_preflight_run }}
         run: |
           set -o pipefail
           mkdir -p package-preflight
-          operation=read
-          if [[ "$MODE" == full ]]; then operation=read-full; fi
-          python3 scripts/package_setup.py "$operation" package-preflight/preflight.json 2>&1 | tee package-preflight/preflight.log
+          python3 scripts/package_setup.py read-full package-preflight/preflight.json 2>&1 | tee package-preflight/preflight.log
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ !cancelled() }}
         with:
@@ -94,7 +119,7 @@ jobs:
 
   resolve:
     needs: package_preflight
-    if: ${{ inputs.mode == 'full' }}
+    if: ${{ inputs.mode == 'full' && needs.package_preflight.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -298,20 +323,24 @@ jobs:
   verdict:
     name: Verify and assemble qualification evidence
     needs: [package_preflight, resolve, native, security, publish, pull]
-    if: ${{ !cancelled() && needs.resolve.result == 'success' }}
+    if: ${{ !cancelled() && github.repository == 'zackboll/sleet-ci' && github.event_name == 'workflow_dispatch' && inputs.mode == 'full' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - id: download
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           pattern: '{package-preflight,controller,native-*,security,shared,pulled-*}-${{ github.run_attempt }}'
           path: aggregate/
       - name: Check all evidence and assemble builder and runtime manifest lists
+        if: ${{ !cancelled() }}
         env:
           ATTEMPT: ${{ github.run_attempt }}
+          DOWNLOAD_RESULT: ${{ steps.download.outcome }}
+          PACKAGE_PREFLIGHT_RUN: ${{ inputs.package_preflight_run }}
           PACKAGE_RESULT: ${{ needs.package_preflight.result }}
           RESOLVE_RESULT: ${{ needs.resolve.result }}
           NATIVE_RESULT: ${{ needs.native.result }}

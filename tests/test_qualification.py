@@ -212,13 +212,16 @@ class EvidenceTests(unittest.TestCase):
         p.write_json(path / "runtime-rpms.json", rpm_report(path, arch))
 
     def verify(self, statuses=None):
-        return v.verify(self.root, self.out, self.context, statuses or ["success"] * 6)
+        return v.terminal_verdict(self.root, self.out, self.context, ["success"] * 6 if statuses is None else statuses,
+                                  standalone_run="41", download_result="success")
 
     def test_complete_case(self):
         result = self.verify()
         self.assertEqual(result["architecture"].keys(), v.MACHINES.keys())
         self.assertEqual(len(result["indexes"]["runtime"]["children"]), 2)
         self.assertEqual(result["disposition"], "READY_FOR_INDEPENDENT_REVIEW")
+        self.assertEqual(p.read_json(self.out / "verdict.json"), result)
+        self.assertFalse((self.out / "rejection.json").exists())
         self.assertEqual(result["architecture"]["arm64"]["harness"]["actual_outcomes"], {"accept": 260, "reject": 8535})
 
     def test_runtime_rpm_transaction_or_scan_mismatch(self):
@@ -332,12 +335,34 @@ class EvidenceTests(unittest.TestCase):
     def test_unexpected_campaign(self):
         for field, value in (("attempt", 2), ("run_id", 43), ("ci_commit", "e" * 40)):
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, "wrong CI run"):
-                v.verify(self.root, self.out, self.context | {field: value}, ["success"] * 6)
+                v.verify(self.root, self.out, self.context | {field: value}, ["success"] * 6,
+                         standalone_run="41", download_result="success")
 
     def test_mandatory_job_must_succeed(self):
-        for result in ("cancelled", "skipped", "failure"):
-            with self.subTest(result=result), self.assertRaisesRegex(ValueError, "mandatory jobs"):
-                self.verify(["success", "success", result, "success", "success", "success"])
+        self.verify()  # An accepted replay must not survive another replay's rejection.
+        for i, name in enumerate(v.MANDATORY_JOBS):
+            for result in ("cancelled", "skipped", "failure", "missing"):
+                with self.subTest(job=name, result=result):
+                    statuses = ["success"] * 6
+                    statuses[i] = result
+                    with self.assertRaisesRegex(ValueError, "mandatory jobs"):
+                        self.verify(statuses)
+                    self.assertEqual(p.read_json(self.out / "rejection.json")["mandatory_jobs"][name], result)
+                    self.assertFalse((self.out / "verdict.json").exists())
+
+    def test_terminal_report_without_controller_or_download(self):
+        (self.root / "controller/controller.json").unlink()
+        with self.assertRaisesRegex(ValueError, "mandatory jobs"):
+            self.verify(["success", "skipped", "skipped", "skipped", "skipped", "skipped"])
+        self.assertIn("mandatory jobs", p.read_json(self.out / "rejection.json")["error"])
+        with self.assertRaises(FileNotFoundError):
+            self.verify()
+        self.assertIn("controller.json", p.read_json(self.out / "rejection.json")["error"])
+        with self.assertRaisesRegex(ValueError, "artifact download"):
+            v.terminal_verdict(self.root, self.out, self.context, ["success"] * 6,
+                               standalone_run="41", download_result="failure")
+        self.assertEqual(p.read_json(self.out / "rejection.json")["artifact_download"], "failure")
+        self.assertFalse((self.out / "verdict.json").exists())
 
     def test_missing_or_changed_package_preflight_rejected(self):
         path = self.root / "package-preflight/preflight.json"
@@ -346,6 +371,7 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             self.verify()
         for change in ({"campaign": self.context | {"attempt": 2}}, {"passed": False}, {"standalone_run_id": None},
+                       {"standalone_run_id": 40},
                        {"packages": {"builder": data["packages"]["builder"]}}):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, "package preflight"):
                 p.write_json(path, data | change)
@@ -473,6 +499,22 @@ class InfrastructureTests(unittest.TestCase):
                                       "PUBLISH_RESULT": "success", "PULL_RESULT": "success"})
             self.assertEqual(result.returncode, 37)
             self.assertIn("deliberate rejection", (work / "verdict/verification.log").read_text())
+
+    def test_terminal_script_rejects_r4_job_outcomes_without_artifacts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            (work / "scripts").symlink_to(REPO / "scripts", target_is_directory=True)
+            result = subprocess.run(["bash", REPO / "scripts/verify_campaign.sh"], cwd=work, capture_output=True,
+                                    env=os.environ | {"ATTEMPT": "1", "PACKAGE_RESULT": "success", "RESOLVE_RESULT": "skipped",
+                                                      "NATIVE_RESULT": "skipped", "SECURITY_RESULT": "skipped", "PUBLISH_RESULT": "skipped",
+                                                      "PULL_RESULT": "skipped", "DOWNLOAD_RESULT": "failure", "PACKAGE_PREFLIGHT_RUN": "41",
+                                                      "GITHUB_REPOSITORY": "zackboll/sleet-ci", "GITHUB_SHA": "1" * 40,
+                                                      "GITHUB_RUN_ID": "42", "GITHUB_RUN_ATTEMPT": "1"})
+            self.assertNotEqual(result.returncode, 0)
+            rejection = p.read_json(work / "verdict/rejection.json")
+            self.assertEqual(rejection["mandatory_jobs"]["resolve"], "skipped")
+            self.assertIn("mandatory jobs", rejection["error"])
+            self.assertFalse((work / "verdict/verdict.json").exists())
 
     def test_content_blob_verification(self):
         with tempfile.TemporaryDirectory() as directory:
