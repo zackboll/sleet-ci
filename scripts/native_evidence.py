@@ -5,27 +5,40 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import subprocess
 import tomllib
 
+from image_content import MANIFEST_MEDIA, blob_path, verify_blobs
 from provenance import (HARNESS_PLATFORMS, HARNESS_TAG, SCHEMA_FILES, SCHEMA_REF,
                         SCHEMA_REPO, SCHEMA_VERSION, digest, read_json, require, sha, write_json)
+from runtime_evidence import filesystem, rpm_report, runtime_config
 
 MAIN = "UCI_MessageDefinitions_v2_5_0.xsd"
 XS_PATH = f"/opt/sleet/spec/{SCHEMA_VERSION}/{MAIN}"
-VALIDATION = frozenset("builder_tools fmt clippy doc generator build test gate audit deny advisory_db licenses "
+HEALTH_TEST = ["CMD-SHELL", "sleet --health-check || exit 1"]
+VALIDATION = frozenset("builder_environment builder_tools fmt clippy doc generator build test gate audit deny advisory_db licenses "
                        "license_artifact all_features_clippy all_features_test".split())
 NATIVE = VALIDATION | frozenset("native source_contract builder_build validate tracked_unchanged runtime_build "
-                               "health_negative builder_transport runtime_transport builder_manifest runtime_manifest "
-                               "builder_sbom runtime_sbom container_scan harness_image broker_start readiness "
-                               "preflight exhaustive final_source".split())
+                               "runtime_inspect health_negative builder_transport runtime_transport builder_manifest runtime_manifest "
+                               "builder_sbom runtime_sbom container_scan runtime_rpms final_source".split())
+PULL = frozenset("pull_builder pull_runtime builder_identity runtime_identity builder_rust health_negative "
+                 "harness_image harness_inventory broker_start readiness preflight exhaustive final_source".split())
 
 
 def podman(*args):
     return subprocess.check_output(["podman", *args], timeout=60)
 
 
-def image_info(ev, kind, image_digest, local_image, arch):
+def init_context(ev, ctl, arch):
+    for name in ("results", "logs"):
+        (ev / name).mkdir(parents=True, exist_ok=True)
+    write_json(ev / "context.json", {"campaign": ctl, "architecture": arch,
+               "host_machine": platform.machine(), "runner_os": os.environ["RUNNER_OS"],
+               "runner_arch": os.environ["RUNNER_ARCH"]})
+
+
+def image_info(ev, kind, image_digest, local_image, arch, registry, pulled_path, transfer):
     manifest_file = ev / f"{kind}.manifest.json"
     config_file = ev / f"{kind}.config.json"
     manifest = read_json(manifest_file)
@@ -35,20 +48,53 @@ def image_info(ev, kind, image_digest, local_image, arch):
     require(image_digest == "sha256:" + digest(manifest_file.read_bytes()), "transport manifest digest mismatch")
     require(manifest["config"]["digest"] == "sha256:" + digest(config_file.read_bytes()), "transport config digest mismatch")
     require(config["architecture"] == arch and config["os"] == "linux", "wrong manifest architecture/OS")
-    # OCI transport may change the config serialization (e.g. stripping Docker's health metadata).
-    # The uncompressed content identity must still be exactly that of the inspected local image.
-    local_layers = read_json(ev / f"{kind}.inspect.json")["RootFS"]["Layers"]
+    require(manifest["mediaType"] == MANIFEST_MEDIA, "unexpected transport serialization")
+    local = read_json(ev / f"{kind}.inspect.json")
+    local_layers = local["RootFS"]["Layers"]
     require(local_layers == config["rootfs"]["diff_ids"], "registry image filesystem differs from local image")
+    pulled, = read_json(pulled_path)
+    check_selected(pulled, manifest, config, arch)
+    if kind == "runtime":
+        require(config["config"]["Healthcheck"]["Test"] == healthcheck(pulled)["Test"] == HEALTH_TEST,
+                "runtime healthcheck lost in transport")
+        for field in ("User", "Entrypoint", "WorkingDir", "Labels", "Env"):
+            require(pulled["Config"][field] == local["config"][field], f"runtime {field} changed in transport")
+    blobs = verify_blobs(registry, manifest)
+    write_json(ev / f"{kind}.content.json", {"manifest_digest": image_digest, "platform": arch,
+               "pulled_config_id": manifest["config"]["digest"], "blobs": blobs})
+    destination = Path(transfer) / kind
+    destination.mkdir(parents=True)
+    for entry in blobs:
+        path = destination / entry["digest"]
+        if not path.exists():
+            shutil.copyfile(blob_path(registry, entry["digest"]), path)
     write_json(ev / f"{kind}.image.json", {
         "digest": image_digest, "local_id": local_id, "mediaType": manifest["mediaType"],
         "size": manifest_file.stat().st_size, "platform": {"architecture": arch, "os": "linux"},
     })
 
 
-def inspect_image(ev, kind, path, arch):
+def healthcheck(info):
+    # Podman image inspect exposes Docker health metadata at the top level;
+    # Docker-style and raw config representations nest it under Config.
+    candidates = [obj[key] for obj in (info, info["Config"]) for key in ("Healthcheck", "HealthCheck")
+                  if key in obj and obj[key] is not None]
+    require(candidates and all(isinstance(h, dict) and h.get("Test") == HEALTH_TEST for h in candidates),
+            "runtime healthcheck absent, incorrect or conflicting")
+    return candidates[0]
+
+
+def check_selected(info, manifest, config, arch):
+    # A Podman local manifest may have different compressed layer descriptors.
+    # The image ID is the registry config hash, which binds all uncompressed layers.
+    require(info["Id"].removeprefix("sha256:") == manifest["config"]["digest"].removeprefix("sha256:")
+            and info["Architecture"] == arch and info["Os"] == "linux"
+            and info["RootFS"]["Layers"] == config["rootfs"]["diff_ids"], "selected child config or filesystem mismatch")
+
+
+def inspect_image(ev, kind, path, arch, ref):
     info, = read_json(path)
     require(info["Architecture"] == arch and info["Os"] == "linux", f"wrong {kind} local image platform")
-    ref = f"localhost/sleet-ci/{kind}:qualified"
     workdir = "/build" if kind == "builder" else "/opt/sleet"
     config = info["Config"]
     require(config["WorkingDir"] == workdir, f"wrong {kind} workdir")
@@ -60,7 +106,9 @@ def inspect_image(ev, kind, path, arch):
         for key, value in {"schema_version": SCHEMA_VERSION, "schema_filename": MAIN, "repo": SCHEMA_REPO,
                            "ref": SCHEMA_REF}.items():
             require(labels.get(f"org.sleet.uci.{key}") == value, f"incorrect runtime schema label {key}")
-        require(config["Healthcheck"]["Test"] == ["CMD-SHELL", "sleet --health-check || exit 1"], "runtime healthcheck mismatch")
+        config = config | {"Healthcheck": healthcheck(info)}
+        runtime_config(config)
+        write_json(ev / "runtime-filesystem.json", filesystem(podman, ref, arch))
         contents = podman("run", "--rm", "--network", "none", "--entrypoint", "/bin/cat", ref,
                           "/opt/sleet/config/server.toml")
         cfg = tomllib.loads(contents.decode())
@@ -111,20 +159,31 @@ def main():
     ev, arch, ctl = args.evidence, args.architecture, read_json(args.controller)
     match args.command, args.args:
         case "init", []:
-            write_json(ev / "context.json", {"campaign": ctl, "architecture": arch,
-                       "host_machine": platform.machine(), "runner_os": os.environ["RUNNER_OS"],
-                       "runner_arch": os.environ["RUNNER_ARCH"]})
-        case "finish", []:
+            init_context(ev, ctl, arch)
+        case "finish" | "finish-pull", []:
+            expected = NATIVE if args.command == "finish" else PULL
             results = {p.name: int(p.read_text()) for p in (ev / "results").iterdir()}
             write_json(ev / "results.json", results)
-            require(NATIVE <= results.keys(), f"missing results: {sorted(NATIVE - results.keys())}")
+            require(expected <= results.keys(), f"missing results: {sorted(expected - results.keys())}")
             require(not any(results.values()), f"failed required results: {[(k, v) for k, v in results.items() if v]}")
         case "source", [source]:
             source_contract(Path(source))
         case "inspect", [kind, path]:
-            inspect_image(ev, kind, path, arch)
-        case "image", [kind, image_digest, local_image]:
-            image_info(ev, kind, image_digest, local_image, arch)
+            inspect_image(ev, kind, path, arch, f"localhost/sleet-ci/{kind}:qualified")
+        case "inspect-pull", [kind, path, ref, native]:
+            native = Path(native)
+            check_selected(read_json(path)[0], read_json(native / f"{kind}.manifest.json"),
+                           read_json(native / f"{kind}.config.json"), arch)
+            inspect_image(ev, kind, path, arch, ref)
+            require(read_json(ev / f"{kind}.inspect.json") == read_json(native / f"{kind}.inspect.json"),
+                    f"{kind}: pulled and built inspections differ")
+            if kind == "runtime":
+                require((ev / "runtime-server.toml").read_bytes() == (native / "runtime-server.toml").read_bytes(),
+                        "pulled embedded server configuration differs")
+                require(read_json(ev / "runtime-filesystem.json") == read_json(native / "runtime-filesystem.json"),
+                        "pulled Micro filesystem evidence differs")
+        case "image", [kind, image_digest, local_image, registry, pulled, transfer]:
+            image_info(ev, kind, image_digest, local_image, arch, registry, pulled, transfer)
         case "sbom", [kind]:
             path = ev / f"{kind}.cdx.json"
             doc = read_json(path)
@@ -133,6 +192,8 @@ def main():
             write_json(ev / f"{kind}.sbom.json", {"architecture": arch, "image_digest":
                        read_json(ev / f"{kind}.image.json")["digest"], "sha256": digest(path.read_bytes()),
                        "components": len(doc["components"])})
+        case "runtime-rpms", []:
+            write_json(ev / "runtime-rpms.json", rpm_report(ev, arch))
         case "harness-digest", []:
             print(ctl["harness"]["platforms"][arch])
         case "harness", [path]:

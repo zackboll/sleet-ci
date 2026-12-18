@@ -3,10 +3,20 @@ name: Qualify Sleet
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: Lightweight GHCR setup/verification or full Sleet qualification
+        type: choice
+        default: verify-packages
+        options:
+          - verify-packages
+          - reproduce-package-creation
+          - full
       source_sha:
-        description: Full lowercase 40-character commit on both Sleet repositories
+        description: Exact reviewed Sleet maintenance commit (required for full only)
         type: string
-        required: true
+      package_preflight_run:
+        description: Successful standalone verify-packages run ID (required for full only)
+        type: string
 
 permissions:
   contents: read
@@ -16,7 +26,100 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  package_setup:
+    name: Lightweight GHCR setup or write verification
+    if: ${{ github.repository == 'zackboll/sleet-ci' && github.event_name == 'workflow_dispatch' && inputs.mode != 'full' && inputs.source_sha == '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Check GHCR using only synthetic content
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -o pipefail
+          case "$MODE" in
+            reproduce-package-creation) operation=reproduce ;;
+            verify-packages) operation=write ;;
+            *) exit 2 ;;
+          esac
+          mkdir -p package-setup
+          python3 scripts/package_setup.py "$operation" package-setup/setup.json 2>&1 | tee package-setup/setup.log
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: package-setup-${{ github.run_attempt }}
+          path: package-setup/
+          if-no-files-found: error
+          retention-days: 14
+
+  standalone_read:
+    name: Verify private GHCR packages with read-only Actions access
+    needs: package_setup
+    if: ${{ github.repository == 'zackboll/sleet-ci' && github.event_name == 'workflow_dispatch' && inputs.mode == 'verify-packages' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Verify package metadata, read access and anonymous denial
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          mkdir -p package-preflight
+          python3 scripts/package_setup.py read package-preflight/preflight.json 2>&1 | tee package-preflight/preflight.log
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: package-preflight-${{ github.run_attempt }}
+          path: package-preflight/
+          if-no-files-found: error
+          retention-days: 14
+
+  package_preflight:
+    name: Verify private GHCR packages for full qualification
+    if: ${{ github.repository == 'zackboll/sleet-ci' && github.event_name == 'workflow_dispatch' && inputs.mode == 'full' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+      actions: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Validate full inputs and verify private package access
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          REQUESTED_SHA: ${{ inputs.source_sha }}
+          PACKAGE_PREFLIGHT_RUN: ${{ inputs.package_preflight_run }}
+        run: |
+          set -o pipefail
+          mkdir -p package-preflight
+          python3 scripts/package_setup.py read-full package-preflight/preflight.json 2>&1 | tee package-preflight/preflight.log
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: package-preflight-${{ github.run_attempt }}
+          path: package-preflight/
+          if-no-files-found: error
+          retention-days: 14
+
   resolve:
+    needs: package_preflight
+    if: ${{ inputs.mode == 'full' && needs.package_preflight.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -68,7 +171,7 @@ jobs:
           ref: ${{ needs.resolve.outputs.commit }}
           path: source
           persist-credentials: false
-      - name: Build, validate, certify and scan
+      - name: Build, strictly validate, scan and export native content
         timeout-minutes: 165
         env:
           QUAL_ARCH: ${{ matrix.arch }}
@@ -81,6 +184,11 @@ jobs:
           path: evidence/
           if-no-files-found: error
           retention-days: 14
+      - name: Transfer verified public-input image blobs
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          key: sleet-qualification-transfer-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.arch }}
+          path: transfer-${{ matrix.arch }}/
 
   security:
     name: SAST, IaC and secrets
@@ -112,34 +220,134 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  verdict:
-    name: Verify and assemble qualification evidence
+  publish:
+    name: Publish isolated qualification manifests
     needs: [resolve, native, security]
-    if: ${{ !cancelled() && needs.resolve.result == 'success' }}
+    if: ${{ github.repository == 'zackboll/sleet-ci' && github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          pattern: '*-${{ github.run_attempt }}'
+          name: controller-${{ github.run_attempt }}
+          path: controller/
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: native-*-${{ github.run_attempt }}
+          path: native-builds/
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          key: sleet-qualification-transfer-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}-amd64
+          path: transfer-amd64/
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          key: sleet-qualification-transfer-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}-arm64
+          path: transfer-arm64/
+          fail-on-cache-miss: true
+      - name: Verify data and publish exact child and list bytes
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          mkdir -p shared
+          python3 scripts/shared.py publish controller/controller.json native-builds . shared 2>&1 | tee shared/publication.log
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: shared-${{ github.run_attempt }}
+          path: shared/
+          if-no-files-found: error
+          retention-days: 14
+
+  pull:
+    name: Pull and certify ${{ matrix.arch }}
+    needs: [resolve, publish]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 95
+    permissions:
+      contents: read
+      packages: read
+    env:
+      QUAL_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: controller-${{ github.run_attempt }}
+          path: controller/
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: native-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: native-build/
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: shared-${{ github.run_attempt }}
+          path: shared/
+      - name: Verify immutable registry content and native platform selection
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: python3 scripts/shared.py pull controller/controller.json native-build shared pulled
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          repository: zackboll/sleet
+          ref: ${{ needs.resolve.outputs.commit }}
+          path: source
+          persist-credentials: false
+      - name: Check selected images and execute real exhaustive certification
+        run: bash scripts/pull_verify.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: pulled-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: pulled/
+          if-no-files-found: error
+          retention-days: 14
+
+  verdict:
+    name: Verify and assemble qualification evidence
+    needs: [package_preflight, resolve, native, security, publish, pull]
+    if: ${{ !cancelled() && github.repository == 'zackboll/sleet-ci' && github.event_name == 'workflow_dispatch' && inputs.mode == 'full' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - id: download
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: '{package-preflight,controller,native-*,security,shared,pulled-*}-${{ github.run_attempt }}'
           path: aggregate/
-      - name: Check all evidence and assemble builder and runtime OCI indexes
+      - name: Check all evidence and assemble builder and runtime manifest lists
+        if: ${{ !cancelled() }}
         env:
           ATTEMPT: ${{ github.run_attempt }}
+          DOWNLOAD_RESULT: ${{ steps.download.outcome }}
+          PACKAGE_PREFLIGHT_RUN: ${{ inputs.package_preflight_run }}
+          PACKAGE_RESULT: ${{ needs.package_preflight.result }}
+          RESOLVE_RESULT: ${{ needs.resolve.result }}
           NATIVE_RESULT: ${{ needs.native.result }}
           SECURITY_RESULT: ${{ needs.security.result }}
-        run: |
-          mkdir -p verdict
-          for name in controller native-amd64 native-arm64 security; do
-            if [[ -d "aggregate/$name-$ATTEMPT" ]]; then
-              mv -- "aggregate/$name-$ATTEMPT" "aggregate/$name"
-            fi
-          done
-          python3 scripts/verdict.py aggregate verdict 2>&1 | tee verdict/verification.log
-          test "$NATIVE_RESULT" = success && test "$SECURITY_RESULT" = success
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+          PULL_RESULT: ${{ needs.pull.result }}
+        run: bash scripts/verify_campaign.sh
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

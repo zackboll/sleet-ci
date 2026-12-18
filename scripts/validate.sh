@@ -3,18 +3,27 @@ set -uo pipefail
 output=/evidence
 bad=0
 run() {
-    local name=$1 code=0
+    local name=$1 code=0 status
     shift
     printf '\n::group::%s (inside builder)\n' "$name"
-    "$@" 2>&1 | tee "$output/logs/$name.log" || code=${PIPESTATUS[0]}
-    printf '%s\n' "$code" > "$output/results/$name"
+    "$@" 2>&1 | tee "$output/logs/$name.log"
+    status=("${PIPESTATUS[@]}")
+    code=${status[0]}
+    if ((status[1] != 0 && code == 0)); then code=${status[1]}; fi
+    printf '%s\n' "$code" > "$output/results/$name" || exit 1
     printf 'exit=%s\n::endgroup::\n' "$code"
     if ((code != 0)); then bad=1; fi
+}
+builder_environment() {
+    id && cat /proc/self/uid_map /proc/self/gid_map &&
+        test "$PWD" = /workspace && test -w /workspace && test -w /evidence &&
+        test "$(id -u)" = 0 && test -x /build/target/release/sleet &&
+        test -s "$SLEET_SCHEMA_PATH" && git rev-parse HEAD
 }
 versions() {
     git --version && make --version && python3 --version && rustc -Vv && cargo -V && \
         cargo fmt --version && cargo clippy --version && cargo audit --version && cargo deny --version && cargo about --version && \
-        [[ $(rustc -V) == 'rustc 1.95.0 '* && $(cargo audit --version) == 'cargo-audit 0.22.1' && \
+        [[ $(rustc -V) == 'rustc 1.95.0 '* && $(cargo audit --version) == 'cargo-audit-audit 0.22.1' && \
            $(cargo deny --version) == 'cargo-deny 0.19.4' && $(cargo about --version) == 'cargo-about 0.9.0' ]]
 }
 audit_databases() {
@@ -28,6 +37,8 @@ audit_databases() {
     done
     [[ $found_audit == 1 && $found_deny == 1 ]]
 }
+run builder_environment builder_environment
+if ((bad != 0)); then exit "$bad"; fi
 run builder_tools versions
 run fmt cargo fmt --all -- --check
 run clippy cargo clippy --locked --workspace --all-targets -- -D warnings

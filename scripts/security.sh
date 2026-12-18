@@ -10,15 +10,20 @@ python3 scripts/provenance.py check controller/controller.json source
 cp controller/controller.json "$ev/context.json"
 python3 scripts/tools.py --directory "$tmp/bin" trivy gitleaks
 export PATH="$tmp/bin:$PATH"
-semgrep=docker.io/semgrep/semgrep@sha256:7dfd648242bcbfa1d0cbb58e624c7cb799e31419e627f1fc7b1d7537d7d139de
+semgrep=docker.io/semgrep/semgrep@sha256:2408c330d17e5454690bb878ecbe48161ca20dca131c763128f0dc4b01e27d40
 rules=bcee624f7732fd29d7fea9a3256a4aa9d3a9bbe3
 git init -q "$tmp/rules"
 git -C "$tmp/rules" fetch -q --depth=1 https://github.com/semgrep/semgrep-rules.git "$rules"
 git -C "$tmp/rules" checkout -q --detach FETCH_HEAD
 test "$(git -C "$tmp/rules" rev-parse HEAD)" = "$rules"
+# Docker cannot create a nested bind target inside a read-only bind. Stage
+# tracked source separately; leave the checkout and Gitleaks history untouched.
+mkdir "$tmp/scan"
+git -C source archive HEAD | tar -x -C "$tmp/scan"
+: > "$tmp/scan/.semgrepignore"
 semgrep_run() {
     docker run --rm --network none -e SEMGREP_SEND_METRICS=off \
-        -v "$ci/source:/src:ro" -v "$tmp/rules/rust/lang/security:/rules:ro" -v "$ci/policy:/policy:ro" \
+        -v "$tmp/scan:/src:ro" -v "$tmp/rules/rust/lang/security:/rules:ro" -v "$ci/policy:/policy:ro" \
         -w /src "$semgrep" semgrep "$@"
 }
 { git --version; docker version; trivy --version; gitleaks version; printf '%s\n' "$semgrep" "$rules";
@@ -30,13 +35,13 @@ record() {
     "$@" > "$ev/logs/$name.log" 2>&1 || code=$?
     printf '%s\n' "$code" > "$ev/results/$name"
     printf '%s: exit %s\n' "$name" "$code"
-    if ((code != 0)); then bad=1; fi
+    if ((code != 0)) && [[ $name != *_raw ]]; then bad=1; fi
 }
 sast() {
-    semgrep_run scan --metrics=off --disable-version-check --strict --error --max-target-bytes 0 --config /rules --json . > "$ev/sast.json"
+    semgrep_run scan --metrics=off --disable-version-check --strict --error --no-git-ignore --max-target-bytes 0 --config /rules --json . > "$ev/sast.json"
 }
 compose() {
-    semgrep_run scan --metrics=off --disable-version-check --strict --error --config /policy/compose.yml --json . > "$ev/compose.json"
+    semgrep_run scan --metrics=off --disable-version-check --strict --error --no-git-ignore --config /policy/compose.yml --json . > "$ev/compose.json"
 }
 iac() {
     trivy --cache-dir "$tmp/trivy" config --skip-check-update --file-patterns 'dockerfile:.*Containerfile$' \
@@ -55,7 +60,7 @@ import sys
 findings = json.loads(Path(sys.argv[1]).read_text())
 assert isinstance(findings, list)
 Path(sys.argv[2]).write_text(json.dumps({"findings": [
-    {key: item.get(key) for key in ("RuleID", "File", "StartLine", "Commit")} for item in findings
+    {key: item.get(key) for key in ("RuleID", "File", "StartLine", "EndLine", "Commit")} for item in findings
 ]}, indent=2) + "\n")
 PY
     else
@@ -65,9 +70,10 @@ PY
     printf 'Gitleaks exit: %s; report omits secret and match text.\n' "$code"
     return "$code"
 }
-record sast sast
+record sast_raw sast
 record iac iac
 record compose compose
-record secrets secrets
+record secrets_raw secrets
+record scan_gate python3 scripts/security_evidence.py "$ev" "$ci/source"
 record tracked_unchanged python3 scripts/provenance.py check controller/controller.json source
 exit "$bad"
