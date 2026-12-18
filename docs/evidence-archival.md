@@ -4,44 +4,50 @@ An offline replay answers: **does this saved full attempt reproduce the historic
 
 ## Collect before expiration
 
-Actions artifacts are retained for 14 days. Archive every attempt you need before expiration and **before** starting a rerun. Use the run ID and attempt number from the review record, not the latest run on a branch. Keep failed, cancelled and standalone attempts for diagnosis, but the replay command expects a successful full qualification and does not turn any other result into a pass.
+The workflow retains Actions artifacts for 14 days. Collect every attempt you need before expiration and **before** starting a rerun. Use the run ID, attempt number and exact commits from the independent review record, not the latest run on a branch or a same-tree merge commit.
 
-Use a new directory per attempt. Preserve the GitHub API responses for the attempt and its jobs, the artifact inventory with the server-reported SHA-256 digests, and the **raw ZIP bytes by artifact ID**. `gh run download` extracts files; it does not retain the original ZIP bytes needed for digest verification. The artifact inventory is run-scoped; select artifact names for the chosen attempt, and never mix ZIPs or job results from different attempts.
-
-The following read-only collection example requires an already authorized `gh` session, `jq` and Bash. Set `RUN`, `ATTEMPT` and `DEST` from the intended attempt and a new absolute destination directory before running it. If an API call fails or a digest is missing, keep the incomplete archive for diagnosis; do not repackage ZIPs or invent missing metadata.
+From a trusted `sleet-ci` checkout, use Python 3.11+ on Linux, a filesystem supporting atomic no-replace directory rename (`renameat2` with `RENAME_NOREPLACE`), and an already authenticated `gh` with `api --paginate --slurp` support. Collection uses only GitHub REST `GET` requests for this repository. It does not dispatch a workflow, query or modify GHCR, or change authentication. Set `EVIDENCE_DIR` to a new absolute output directory under an existing, trusted parent; don't put it in a source checkout or inside another archive. The frozen campaign is the example below:
 
 ```bash
-set -euo pipefail
-umask 077
-repo=zackboll/sleet-ci
-base="repos/$repo/actions/runs/${RUN:?Set the run ID}"
-mkdir "${DEST:?Set a new archive directory}"
-cd "$DEST"
-mkdir archives
-
-gh api "$base/attempts/${ATTEMPT:?Set the attempt}" > attempt.json
-gh api --paginate "$base/attempts/$ATTEMPT/jobs?per_page=100" |
-  jq -s '{total_count: .[0].total_count, jobs: [.[].jobs[]]}' > jobs.json
-gh api --paginate "$base/artifacts?per_page=100" > artifacts-pages.jsonl
-jq -s --arg suffix "-$ATTEMPT" '
-  [.[].artifacts[] | select(.name | endswith($suffix))] |
-  {total_count: length, artifacts: .}' artifacts-pages.jsonl > artifacts.json
-
-jq -er '.artifacts[] |
-  if (.expired == false and (.id | tostring | test("^[1-9][0-9]*$")) and
-      (.name | test("^[a-z0-9-]+$")) and
-      (.digest | test("^sha256:[a-f0-9]{64}$")))
-  then [.id, .name] | @tsv else error("invalid artifact metadata") end' artifacts.json > artifact-downloads.tsv
-while IFS=$'\t' read -r id name; do
-  (set -o noclobber; gh api "repos/$repo/actions/artifacts/$id/zip" > "archives/$name.zip")
-done < artifact-downloads.tsv
-
-gh api "$base/attempts/$ATTEMPT/logs" > workflow-logs.zip
+python3 scripts/archive_campaign.py collect --run 50233213877 --attempt 1 \
+  --companion f57ceb5313d4a7411953258b09c452a1f9608c87 \
+  --source bb69f424c466a1f4fb2280e1bd8d6970d7ff2436 \
+  --tree 937cfb3615fa6b8ecc25903c2cf32ccf43f3d684 \
+  --preflight-run 50232981744 --output "$EVIDENCE_DIR"
 ```
 
-Review the inventory for missing or expired artifacts. Run the offline check below while the originals are still available. Also preserve the standalone preflight's attempt metadata, jobs, raw ZIPs and workflow logs separately, along with the reviewed dispatch inputs and run URL. The replay uses the full attempt's own preflight artifact; it does not re-verify the standalone archive or workflow logs. For failed runs, save the terminal `rejection.json`, `verification.log` and job logs if available. Missing or expired evidence is not a new engineering test failure and cannot be recovered by rerunning the workflow.
+The collector fetches the original attempt response and all pages of job and run-scoped artifact metadata. It creates the verifier's filtered `artifacts.json` and downloads the **original ZIP bytes by artifact ID**. It checks attempt, job and artifact metadata, SHA-256 against GitHub's recorded digests, source and campaign provenance inside the ZIPs, and the standalone run referenced by the full attempt's preflight report. The hosted policy fixes the associated preflight at **attempt 1**. `--tree` and `--preflight-run` let you cross-check independently recorded values; otherwise they come from artifact evidence. Neither is inferred from the latest run. The preflight archive is saved under `standalone-preflight/` with its own metadata, ZIPs and logs. The offline verifier uses the full attempt's preflight ZIP, not that subdirectory or the logs.
 
-Keep the metadata, ZIPs and review record in immutable or access-controlled storage. Record the expected run, attempt, companion commit, source commit, source tree, standalone preflight run ID and artifact hashes in a **separately trusted** record (for example, a signed archival manifest). To retain the verifier for offline use, preserve a trusted Git repository or bundle containing the frozen companion commit and its objects; a source tarball or a shallow clone of a newer `main` is not sufficient. Do not archive credentials.
+On exit **0** with `status: "archived"`, the directory has been published and contains `summary.json`, `CAMPAIGN.txt` and a sorted `SHA256SUMS` covering every saved file except itself. The summary records original hosted conclusions, raw artifact digests and log availability; HTTP 404/410 for a log is recorded as unavailable. Failed and cancelled full attempts can also be archived: the collector preserves their available evidence (including a terminal rejection ZIP if uploaded) and does not require artifacts that were never produced. When no source report was produced, the summary records the expected source without claiming to have confirmed it. When an operator supplies a preflight ID but no full preflight report exists, the standalone archive is explicitly marked as operator-supplied, not linked by evidence. There is no successful replay command for failed or cancelled attempts.
+
+### Validate or recover an acquisition
+
+```bash
+python3 scripts/archive_campaign.py validate "$EVIDENCE_DIR"
+python3 scripts/archive_campaign.py recover "$INCOMPLETE_DIR" --output "$EVIDENCE_DIR"
+```
+
+`validate` is offline and read-only. It checks the exact regular-file content inventory against `SHA256SUMS`; it does not run the verifier or authenticate the manifest. Keep local replay output outside the archive. On exit **1** from collection, read the JSON response and the `failure.json` in the named `.<output>.incomplete-*` sibling, if staging began. That directory can include `.part` files, unvalidated downloads and upstream metadata. It is not a completed archive. Ctrl-C is reported; a hard kill, power loss, or full disk can leave staging without a written failure report. In that case look for the reserved staging name and its `request.json`. If a post-rename directory sync fails, the collector reports `publication_unconfirmed`: validate the published directory rather than retrying over it.
+
+Use `recover` with a staging directory you trust and only after its original collector has stopped. Recovery rereads the saved explicit request; check it against the review record first. It starts in fresh staging, re-fetches inventories and logs, and reuses only matching ZIPs whose bytes agree with the freshly fetched GitHub digest. Partial or corrupt bytes are never resumed in place. Recovery does not modify the old staging or replace an existing destination. If no usable `request.json` remains, collect afresh with the reviewed inputs.
+
+If GitHub says an artifact expired, returns no digest, or no longer lists an expected artifact, keep any incomplete acquisition and record the limitation. A ZIP retained in staging can be reused when a fresh inventory still supplies its matching digest, even if that row is now marked expired. Otherwise, use a separately preserved archive and its trusted hashes for offline replay when available. Do not repackage extracted files, substitute a ZIP from another attempt, or rerun hosted qualification merely to regenerate historical evidence. Losing evidence is not an engineering test failure.
+
+### Retain the frozen Git objects
+
+Keep a trusted full companion Git repository or create a local Git bundle from a trusted clone containing the **exact frozen commit**. For example, in that clone:
+
+```bash
+FROZEN=f57ceb5313d4a7411953258b09c452a1f9608c87
+git branch archive/frozen-50233213877 "$FROZEN"
+git bundle create "$BUNDLE" refs/heads/archive/frozen-50233213877
+git bundle verify "$BUNDLE"
+# In a separate location, including offline:
+git clone --branch archive/frozen-50233213877 "$BUNDLE" "$COMPANION_GIT"
+git -C "$COMPANION_GIT" rev-parse HEAD HEAD^{tree}
+```
+
+Set `BUNDLE` and `COMPANION_GIT` to absolute paths outside the evidence directory, and compare the reconstructed commit and tree with the review record. This branch is local; no push is required. A source tarball or a shallow clone at a newer `main` does not necessarily retain the historical Git objects. Store the bundle and archive in immutable or access-controlled storage; record the bundle hash, archive manifest hash, run, attempt, companion commit, source commit/tree, standalone run ID and artifact hashes in a separately trusted record, for example a signed archival manifest.
 
 ## Replay offline
 
@@ -71,9 +77,13 @@ On 2026-12-18, the archived run `50233213877`, attempt `1`, replayed with networ
 | `verdict.json` | `9dad52c28bf107367ddb467a6323bd6f669807a99e28ac5574847476a999fab8` |
 | `verification.log` | `7db9c012961faaae713fdcc4cf23e65a58c182df914a567e5fbbc510d49aedf5` |
 
+The automated collector also retrieved all 11 original ZIPs (nine full and two standalone) from GitHub for these same attempts, matching the previously preserved ZIPs byte-for-byte. Both workflow log ZIPs and all 11 non-skipped job logs were collected; the nine skipped jobs had no individual logs (HTTP 404). The collected archive passed manifest validation before and after network-disabled, read-only replay and reproduced both hashes above.
+
 ### Trust and scope
 
-The archived GitHub API metadata is locally supplied, not signed or independently fetched by this tool. Hash matching proves integrity relative to that inventory, not authenticity: someone who can replace both metadata and evidence can recompute hashes. Supply the identities from the independent review record and authenticate it and the archived hashes separately. Only point the command at a trusted local Git repository and a reviewed companion commit: the replay executes the frozen scripts as local code. The tool uses a minimal subprocess environment and does not require network access, but is not an OS sandbox. Run disconnected or in a network-disabled environment if network isolation is required.
+The collector uses the existing `gh` authentication; don't put tokens in inputs, scripts, or archives, and don't enable HTTP debugging when collecting evidence. It does not save `gh` diagnostics or HTTP headers. The unmodified Actions logs and artifacts can still contain sensitive output if a hosted job logged it. Treat archives and staging as sensitive and review access before sharing.
+
+The collector obtains evidence and digests from GitHub, but the ZIPs, API responses and local manifest are not signed attestations. The offline verifier only sees locally supplied inputs; someone who can replace both metadata and evidence can recompute hashes. Authenticate the independent review record and archived hashes separately. Only point replay at a trusted local Git repository and reviewed companion commit: replay executes the frozen scripts as local code. It uses a minimal subprocess environment and works without network, but is not an OS sandbox. Run disconnected or in a network-disabled environment if network isolation is required.
 
 The frozen attempt returned `READY_FOR_INDEPENDENT_REVIEW`, not upstream acceptance. Its inputs are `bb69f424…` (Sleet) and `f57ceb53…` (companion), not their same-tree merge commits. Replay does not confirm current GHCR access or association, supersede native GitLab checks, authorize hosted publication of a different source SHA, adopt a different OMS broker revision, or lift an OMS engineering hold.
 
