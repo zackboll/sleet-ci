@@ -1,14 +1,14 @@
 # Sleet CI qualification
 
-This public companion qualifies immutable Git commits from [the Sleet GitHub mirror](https://github.com/zackboll/sleet). The [GitLab fork](https://gitlab.com/zackboll/sleet) remains authoritative (project `88732916`, push mirror `4191588`, keep divergent refs enabled). Changes to this repository neither change Sleet refs nor approve, adopt, or merge Sleet revisions. Open-Arsenal has not accepted this evidence as a replacement for its GitLab checks.
+This public companion qualifies immutable Git commits from [the Sleet GitHub mirror](https://github.com/zackboll/sleet). The [GitLab fork](https://gitlab.com/zackboll/sleet) remains authoritative (project `88732916`, push mirror `4195212`, keep divergent refs enabled). Changes to this repository neither change Sleet refs nor approve, adopt, or merge Sleet revisions. Open-Arsenal has not accepted this evidence as a replacement for its GitLab checks.
 
 ## Run and recover
 
-Dispatch **Qualify Sleet** on `main` with `source_sha`, a full lowercase 40-character commit present on both hosts. The selected branch does not matter: enter its mirrored commit, not the branch name. The workflow independently fetches the commit object on each host, verifies its tree and lockfile, checks the pinned UCI and harness, and hands this identity to both native runners and the scanner. All source checkouts are detached and use `persist-credentials: false`.
+Dispatch **Qualify Sleet** on the companion ref that contains the reviewed workflow (currently PR #1's `sleet-github-003r1`; use `main` only after it contains that workflow). Enter the exact reviewed, mirrored Sleet commit in `source_sha`, not a branch name. The workflow independently verifies the commit, tree, lockfile, parent and Containerfile on both hosts, checks the pinned UCI and harness, and hands the same source identity to both native runners and the scanner. See the [R3 source and runtime contract](docs/qualification-r3.md). All source checkouts are detached and use `persist-credentials: false`.
 
 ```sh
-gh workflow run qualify.yml --repo zackboll/sleet-ci --ref main \
-  -f source_sha=53393423af7078000b07176a24bf4b838fbe8e48
+gh workflow run qualify.yml --repo zackboll/sleet-ci --ref sleet-github-003r1 \
+  -f source_sha=bb69f424c466a1f4fb2280e1bd8d6970d7ff2436
 gh run list --repo zackboll/sleet-ci --workflow qualify.yml --limit 5
 gh run watch RUN_ID --repo zackboll/sleet-ci --exit-status
 gh run download RUN_ID --repo zackboll/sleet-ci --dir "$HOME/sleet-github-003-evidence/RUN_ID"
@@ -31,7 +31,7 @@ Local CI development: `make check` runs unit tests, Bash syntax validation and c
 
 ## Evidence, visibility, and cost
 
-Use `controller-ATTEMPT/controller.json`, `native-{amd64,arm64}-ATTEMPT`, `security-ATTEMPT` and `verdict-ATTEMPT` together. Controller records the two Git identities, CI SHA, run and attempt, schema and harness. Native artifacts contain measured tools, per-command real exits (`results/`), logs, license HTML, image metadata, scan evidence, preflight, broker logs, JUnit, and validation reports. `validate` or `gate` alone does not pass: direct `audit` and `deny` must both be zero, with advisory DB commits in `logs/advisory_db.log`. Runtime Trivy DB metadata is retained separately. Only a successful hosted workflow with `verdict.json` for the exact campaign has passed the companion checks. A failed source check, external failure and tool/runner failure are distinct even when Actions shows `failure` for all three.
+Use `controller-ATTEMPT/controller.json`, `native-{amd64,arm64}-ATTEMPT`, `security-ATTEMPT`, `shared-ATTEMPT`, `pulled-{amd64,arm64}-ATTEMPT` and `verdict-ATTEMPT` together. Controller records the two Git identities, CI SHA, run and attempt, schema and harness. Native artifacts contain measured tools, per-command real exits (`results/`), logs, license HTML, image metadata, RPM and scan evidence. Fresh-pull artifacts contain preflight, broker logs, JUnit, and validation reports. `validate` or `gate` alone does not pass: direct `audit` and `deny` must both be zero, with advisory DB commits in `logs/advisory_db.log`. Runtime Trivy DB metadata is retained separately. Only a successful hosted workflow with `verdict.json` for the exact campaign has passed the companion checks. A failed source check, external failure and tool/runner failure are distinct even when Actions shows `failure` for all three.
 
 Evidence includes raw Docker schema 2 child manifests/configs and raw GHCR list bytes, all with SHA-256 bindings. The dedicated GHCR lists are pulled by digest on fresh native hosts. Layer diff IDs and the exact config ID link built and selected filesystems; Docker schema 2 retains runtime health metadata. Large content is transferred separately via bounded Actions cache entries from reviewed public inputs only. There is no production publication; do not put proprietary inputs or credentials in this workflow. See the [003R2 storage policy](docs/qualification-r2.md).
 
@@ -41,4 +41,4 @@ An OMS qualification record can cite the source commit, tree and lock digest, CI
 
 ## Mirror credentials
 
-The GitLab push mirror is the only consumer of its GitHub credential. Before expiration, the authorized owner should provision a GitHub token restricted to the Sleet mirror and the permissions required for updating the mirrored refs (including workflow writes only if actually required). Replace the existing `4191588` mirror credential through GitLab's repository mirroring UI, preserve **Keep divergent refs**, verify the expected direction and callbacks/ref results, then revoke the retired token. Do not copy it into Actions, logs, git remotes, or this repository; do not create a second mirror. Verify branches/tags with independent `git ls-remote --refs` against the two public endpoints.
+The GitLab push mirror is the only consumer of its GitHub credential. Before expiration, the authorized owner should provision a GitHub token restricted to the Sleet mirror and the permissions required for updating the mirrored refs (including workflow writes only if actually required). Update the credential on the existing mirror (`4195212` at R3) through GitLab's repository mirroring UI, preserve **Keep divergent refs**, verify the push direction and successful update, then revoke the retired token. Do not copy it into Actions, logs, git remotes, or this repository; do not create a second mirror. Verify branches, tags and annotated-tag peeled targets with independent `git ls-remote` against the two public endpoints.

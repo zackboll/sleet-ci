@@ -13,7 +13,7 @@ from urllib.parse import urlencode, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 from image_content import INDEX_MEDIA, MANIFEST_MEDIA
-from provenance import COMPANION, INITIAL, campaign_context, digest, read_json, require, sha, write_json
+from provenance import COMPANION, campaign_context, digest, publication_source, read_json, require, sha, write_json
 
 ARCHES = ("amd64", "arm64")
 KINDS = ("builder", "runtime")
@@ -160,7 +160,7 @@ def verify_package(kind):
 
 
 def publish(ctl, native, transfer, out):
-    require(ctl["source"] == INITIAL, "only the independently reviewed source may transfer images")
+    publication_source(ctl)
     tag = qualify_tag(ctl)
     report = {}
     for kind in KINDS:

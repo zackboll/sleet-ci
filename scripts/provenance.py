@@ -19,6 +19,15 @@ INITIAL = {
     "tree": "20fc993bd5860c53c5cc1edd2063c6a3ac2bdd60",
     "lock_sha256": "be57e8d7934fced9cc04ebc9c34c0bdd525e18b597d44d9b012ce8d789e08437",
 }
+MAINTENANCE = {
+    "commit": "bb69f424c466a1f4fb2280e1bd8d6970d7ff2436",
+    "tree": "937cfb3615fa6b8ecc25903c2cf32ccf43f3d684",
+    "lock_sha256": INITIAL["lock_sha256"],
+}
+MAINTENANCE_RECIPE = {
+    "parent": INITIAL["commit"],
+    "containerfile_sha256": "aead8134f3694af098ca6ce3c8f705cdd1fe754444bb344c95a8e3cb111c7e78",
+}
 SCHEMA_REPO = "https://gitlab.com/open-arsenal/uci/standard.git"
 SCHEMA_REF = "73a286fc4b881d9f328dbd64148525606a92c33a"
 SCHEMA_VERSION = "002.5.0"
@@ -93,6 +102,13 @@ def clean_checkout(path, expected):
     require(digest((Path(path) / "Cargo.lock").read_bytes()) == expected["lock_sha256"], "working lockfile changed")
 
 
+def publication_source(ctl):
+    require(ctl["source"] == MAINTENANCE and ctl["requested_ref"] == MAINTENANCE["commit"]
+            and ctl["remote_sources"] == {GITHUB: MAINTENANCE, GITLAB: MAINTENANCE}
+            and ctl["runtime_recipe"] == MAINTENANCE_RECIPE,
+            "only the reviewed maintenance source may transfer images")
+
+
 def campaign_context():
     require(os.environ["GITHUB_REPOSITORY"] == "zackboll/sleet-ci", "incorrect companion repository")
     return {
@@ -122,14 +138,24 @@ def verify_harness_index():
 def resolve(commit):
     sha(commit)
     found = {}
+    recipes = {}
     with tempfile.TemporaryDirectory() as tmp:
         for name, url in (("github", GITHUB), ("gitlab", GITLAB)):
             path = Path(tmp, name)
             path.mkdir()
             found[url] = identity(fetch(path, url, commit), "FETCH_HEAD")
+            if commit == MAINTENANCE["commit"]:
+                headers = git(path, "cat-file", "commit", commit).split(b"\n\n", 1)[0].splitlines()
+                parents = [line.removeprefix(b"parent ").decode() for line in headers if line.startswith(b"parent ")]
+                require(parents == [MAINTENANCE_RECIPE["parent"]], "incorrect maintenance parent")
+                recipes[url] = {"parent": parents[0], "containerfile_sha256":
+                                digest(git(path, "show", f"{commit}:Containerfile"))}
         require(found[GITHUB] == found[GITLAB], "GitHub/GitLab source identity mismatch")
         if commit == INITIAL["commit"]:
             require(found[GITHUB] == INITIAL, "initial qualification identity mismatch")
+        if commit == MAINTENANCE["commit"]:
+            require(found[GITHUB] == MAINTENANCE and all(r == MAINTENANCE_RECIPE for r in recipes.values()),
+                    "maintenance source identity mismatch")
         path = Path(tmp, "schema")
         path.mkdir()
         fetch(path, SCHEMA_REPO, SCHEMA_REF)
@@ -140,6 +166,7 @@ def resolve(commit):
     return {
         **campaign_context(), "source_repository": GITHUB, "authoritative_repository": GITLAB,
         "requested_ref": commit, "source": found[GITHUB], "remote_sources": found,
+        **({"runtime_recipe": recipes[GITHUB]} if recipes else {}),
         "schema": {"repository": SCHEMA_REPO, "commit": SCHEMA_REF, "tree": sha(schema_tree),
                    "version": SCHEMA_VERSION, "files": actual},
         "harness": {"repository": HARNESS_REPO, "tag": HARNESS_TAG, "index": HARNESS_INDEX,
@@ -158,7 +185,10 @@ def main():
     if args.cmd == "check":
         clean_checkout(args.checkout, read_json(args.controller)["source"])
     else:
-        controller = resolve(os.environ["REQUESTED_SHA"])
+        commit = sha(os.environ["REQUESTED_SHA"])
+        require(commit == MAINTENANCE["commit"], "full qualification requires the reviewed maintenance commit")
+        controller = resolve(commit)
+        publication_source(controller)
         write_json(args.output, controller)
         with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
             print(f"commit={controller['source']['commit']}", file=output)

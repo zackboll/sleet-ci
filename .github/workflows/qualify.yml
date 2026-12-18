@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       source_sha:
-        description: Full lowercase 40-character commit on both Sleet repositories
+        description: Exact reviewed Sleet maintenance commit (full lowercase SHA)
         type: string
         required: true
 
@@ -119,7 +119,7 @@ jobs:
 
   publish:
     name: Publish isolated qualification manifests
-    needs: [resolve, native]
+    needs: [resolve, native, security]
     if: ${{ github.repository == 'zackboll/sleet-ci' && github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45

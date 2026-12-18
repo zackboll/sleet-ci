@@ -109,9 +109,10 @@ trap cleanup EXIT
 disk initial
 python3 "$ci/scripts/provenance.py" check "$ctl" "$source_dir"
 python3 - "$ctl" <<'PY'
-import json, sys
-if json.load(open(sys.argv[1]))["source"]["commit"] != "53393423af7078000b07176a24bf4b838fbe8e48":
-    raise SystemExit("Complete image transfer requires separate source and licensing review")
+import sys
+sys.path.insert(0, "scripts")
+from provenance import publication_source, read_json
+publication_source(read_json(sys.argv[1]))
 PY
 "${py[@]}" init
 python3 "$ci/scripts/tools.py" --directory "$tmp/bin" syft trivy cyclonedx
@@ -155,7 +156,10 @@ for kind in builder runtime; do
     image=$builder; if [[ $kind == runtime ]]; then image=$runtime; fi
     record "${kind}_manifest" registry_blob "$kind" "$image"
     record "${kind}_sbom" sbom "$kind" || :
-    if [[ $kind == runtime ]]; then record container_scan runtime_scan || :; fi
+    if [[ $kind == runtime ]]; then
+        record container_scan runtime_scan || :
+        record runtime_rpms "${py[@]}" runtime-rpms || :
+    fi
     podman rm -f sleet-registry-qualification
     rm -rf -- "$tmp/registry"
     disk "after-$kind-catalog"

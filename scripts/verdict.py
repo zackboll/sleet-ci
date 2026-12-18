@@ -10,8 +10,9 @@ from native_evidence import NATIVE, PULL, HEALTH_TEST, check_selected
 from image_content import INDEX_MEDIA, MANIFEST_MEDIA
 from shared import KINDS, child_evidence, package, qualify_tag
 from security_evidence import scan_gate
-from provenance import (GITHUB, GITLAB, HARNESS_INDEX, HARNESS_PLATFORMS, INITIAL, SCHEMA_FILES,
-                        SCHEMA_REF, campaign_context, digest, read_json, require, sha, write_json)
+from provenance import (GITHUB, GITLAB, HARNESS_INDEX, HARNESS_PLATFORMS, SCHEMA_FILES,
+                        SCHEMA_REF, campaign_context, digest, publication_source, read_json, require, sha, write_json)
+from runtime_evidence import rpm_report
 
 MACHINES = {"amd64": ("x86_64", "X64"), "arm64": ("aarch64", "ARM64")}
 SECURITY = {"scan_gate", "iac", "compose", "tracked_unchanged"}
@@ -26,8 +27,7 @@ def controller_check(ctl, campaign):
     require(ctl["source_repository"] == GITHUB and ctl["authoritative_repository"] == GITLAB
             and ctl["remote_sources"] == {GITHUB: source, GITLAB: source}, "unverified remote source identity")
     require(ctl["requested_ref"] == commit, "resolved SHA differs from requested SHA")
-    if commit == INITIAL["commit"]:
-        require(source == INITIAL, "initial source identity mismatch")
+    publication_source(ctl)
     require(ctl["schema"]["commit"] == SCHEMA_REF and ctl["schema"]["files"] == SCHEMA_FILES, "wrong schema identity")
     require(ctl["harness"]["index"] == HARNESS_INDEX and ctl["harness"]["platforms"] == HARNESS_PLATFORMS,
             "wrong harness index or platform pins")
@@ -57,6 +57,9 @@ def harness_check(path, arch):
     require(all(v["passed"] is True and v["actual"] == v["expected"] and
                 v["error_code"] == ("Invalid-Message" if v["expected"] == "reject" else None) for v in variants),
             "exhaustive variant skipped or failed")
+    expected = dict(Counter(v["expected"] for v in variants))
+    actual = dict(Counter(v["actual"] for v in variants))
+    require(expected == actual == VARIANT_OUTCOMES, "unexpected exhaustive acceptance/rejection totals")
     failures = read_json(path / "validation-failures.json")
     report_meta(failures["meta"], 0)
     require(failures["results"] == [], "exhaustive failure report is not empty")
@@ -69,7 +72,8 @@ def harness_check(path, arch):
             and not any(counts[k] for k in ("failures", "errors", "skipped"))
             and not any(case.find(k) is not None for case in cases for k in ("failure", "error", "skipped")),
             f"incomplete or failing exhaustive JUnit evidence: {counts}")
-    return {**counts, "variants": meta["total"], "variant_inventory_sha256": VARIANT_INVENTORY,
+    return {**counts, "variants": meta["total"], "expected_outcomes": expected, "actual_outcomes": actual,
+             "variant_inventory_sha256": VARIANT_INVENTORY,
             "cert_inventory_sha256": CERT_INVENTORY, "by_message_type": dict(Counter(v["message_type"] for v in variants)),
             "harness_digest": image["digest"]}
 
@@ -79,6 +83,7 @@ def harness_check(path, arch):
 # compare multisets (not sets), and don't hash nondeterministic generated payloads.
 CERT_INVENTORY = "478ec1e73063d7091d01c91ee23fabacdc8306258059d559a1b3d2daac7894b8"
 VARIANT_INVENTORY = "6b905b698a042193a028916f271a973ba88834f5d02ca9f543292770f382e215"
+VARIANT_OUTCOMES = {"accept": 260, "reject": 8535}
 
 
 def inventory_hash(rows):
@@ -164,6 +169,8 @@ def pull_check(path, native, arch, ctx, indexes):
             require(inspect["config"]["Healthcheck"]["Test"] == HEALTH_TEST, "incorrect pulled runtime health metadata")
             require((native / "runtime-server.toml").read_bytes() == (path / "runtime-server.toml").read_bytes(),
                     "pulled runtime configuration mismatch")
+            require(read_json(path / "runtime-filesystem.json") == read_json(native / "runtime-filesystem.json"),
+                    "pulled Micro filesystem evidence differs")
     require((path / "logs/broker.log").stat().st_size > 0, "missing broker logs")
     require((path / "harness-schema.sha256").stat().st_size > 0, "missing harness schema evidence")
     return harness_check(path, arch)
@@ -193,11 +200,14 @@ def verify(root, out, campaign, mandatory_jobs):
         require(read_json(path / "trivy-db.json")["VulnerabilityDB"]["UpdatedAt"], "missing vulnerability DB provenance")
         scan = read_json(path / "container-scan.json")["Results"]
         require(scan and not any(row.get("Vulnerabilities") for row in scan), "empty or failed runtime vulnerability scan")
+        rpms = rpm_report(path, arch)
+        require(read_json(path / "runtime-rpms.json") == rpms, "inconsistent runtime RPM evidence")
         require(read_json(path / "builder.inspect.json")["release_sha256"] == read_json(path / "runtime.inspect.json")["release_sha256"],
                 "release executable mismatch")
         for kind in descriptors:
             descriptors[kind].append(image_descriptor(path, kind, arch))
         verdict["architecture"][arch] = {"result": "passed", "audit": codes["audit"], "deny": codes["deny"],
+                                        "runtime_rpms": rpms, "container_scan": codes["container_scan"],
                                         "sboms": {k: read_json(path / f"{k}.sbom.json") for k in KINDS}}
     require(mandatory_jobs == ["success"] * 5,
             f"mandatory jobs did not all succeed: {mandatory_jobs}")

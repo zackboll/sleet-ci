@@ -3,7 +3,7 @@
 import argparse
 from pathlib import Path
 
-from provenance import INITIAL, git, read_json, require, write_json
+from provenance import INITIAL, MAINTENANCE, git, publication_source, read_json, require, write_json
 
 
 SAST = ("rules.args", "sleet/src/main.rs", 393, 43, 393, 59)
@@ -21,6 +21,9 @@ def scan_gate(path, ctl):
 
     sast, compose, secrets = (read_json(path / f"{name}.json") for name in ("sast", "compose", "secrets"))
     exact = ctl["source"] == INITIAL
+    if ctl["source"] == MAINTENANCE:
+        publication_source(ctl)
+        exact = True  # Same Rust files and reachable historical finding; see qualification-r3.md.
     unresolved = []
     for name, report, expected, identify in (("sast", sast, SAST, finding_key),
                                             ("secrets", secrets, SECRET, lambda item: tuple(item[key] for key in (

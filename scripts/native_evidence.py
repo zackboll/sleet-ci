@@ -12,6 +12,7 @@ import tomllib
 from image_content import MANIFEST_MEDIA, blob_path, verify_blobs
 from provenance import (HARNESS_PLATFORMS, HARNESS_TAG, SCHEMA_FILES, SCHEMA_REF,
                         SCHEMA_REPO, SCHEMA_VERSION, digest, read_json, require, sha, write_json)
+from runtime_evidence import filesystem, rpm_report, runtime_config
 
 MAIN = "UCI_MessageDefinitions_v2_5_0.xsd"
 XS_PATH = f"/opt/sleet/spec/{SCHEMA_VERSION}/{MAIN}"
@@ -20,7 +21,7 @@ VALIDATION = frozenset("builder_environment builder_tools fmt clippy doc generat
                        "license_artifact all_features_clippy all_features_test".split())
 NATIVE = VALIDATION | frozenset("native source_contract builder_build validate tracked_unchanged runtime_build "
                                "runtime_inspect health_negative builder_transport runtime_transport builder_manifest runtime_manifest "
-                               "builder_sbom runtime_sbom container_scan final_source".split())
+                               "builder_sbom runtime_sbom container_scan runtime_rpms final_source".split())
 PULL = frozenset("pull_builder pull_runtime builder_identity runtime_identity builder_rust health_negative "
                  "harness_image harness_inventory broker_start readiness preflight exhaustive final_source".split())
 
@@ -56,7 +57,7 @@ def image_info(ev, kind, image_digest, local_image, arch, registry, pulled_path,
     if kind == "runtime":
         require(config["config"]["Healthcheck"]["Test"] == healthcheck(pulled)["Test"] == HEALTH_TEST,
                 "runtime healthcheck lost in transport")
-        for field in ("User", "Entrypoint", "WorkingDir", "Labels"):
+        for field in ("User", "Entrypoint", "WorkingDir", "Labels", "Env"):
             require(pulled["Config"][field] == local["config"][field], f"runtime {field} changed in transport")
     blobs = verify_blobs(registry, manifest)
     write_json(ev / f"{kind}.content.json", {"manifest_digest": image_digest, "platform": arch,
@@ -106,6 +107,8 @@ def inspect_image(ev, kind, path, arch, ref):
                            "ref": SCHEMA_REF}.items():
             require(labels.get(f"org.sleet.uci.{key}") == value, f"incorrect runtime schema label {key}")
         config = config | {"Healthcheck": healthcheck(info)}
+        runtime_config(config)
+        write_json(ev / "runtime-filesystem.json", filesystem(podman, ref, arch))
         contents = podman("run", "--rm", "--network", "none", "--entrypoint", "/bin/cat", ref,
                           "/opt/sleet/config/server.toml")
         cfg = tomllib.loads(contents.decode())
@@ -177,6 +180,8 @@ def main():
             if kind == "runtime":
                 require((ev / "runtime-server.toml").read_bytes() == (native / "runtime-server.toml").read_bytes(),
                         "pulled embedded server configuration differs")
+                require(read_json(ev / "runtime-filesystem.json") == read_json(native / "runtime-filesystem.json"),
+                        "pulled Micro filesystem evidence differs")
         case "image", [kind, image_digest, local_image, registry, pulled, transfer]:
             image_info(ev, kind, image_digest, local_image, arch, registry, pulled, transfer)
         case "sbom", [kind]:
@@ -187,6 +192,8 @@ def main():
             write_json(ev / f"{kind}.sbom.json", {"architecture": arch, "image_digest":
                        read_json(ev / f"{kind}.image.json")["digest"], "sha256": digest(path.read_bytes()),
                        "components": len(doc["components"])})
+        case "runtime-rpms", []:
+            write_json(ev / "runtime-rpms.json", rpm_report(ev, arch))
         case "harness-digest", []:
             print(ctl["harness"]["platforms"][arch])
         case "harness", [path]:

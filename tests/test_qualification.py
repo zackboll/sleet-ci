@@ -14,6 +14,7 @@ import provenance as p
 import verdict as v
 from image_content import verify_blobs
 from native_evidence import HEALTH_TEST, PULL, healthcheck
+from runtime_evidence import AFTER, BEFORE, FILES, GLIBC, MICRO_ENV, RPM_ARCH, rpm_report
 from security_evidence import SAST, SECRET
 from shared import KINDS, child_evidence, package, qualify_tag
 
@@ -53,6 +54,18 @@ class ControllerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "GitHub/GitLab"):
                 p.resolve(p.INITIAL["commit"])
 
+    def test_only_exact_maintenance_source_can_transfer(self):
+        good = {"source": p.MAINTENANCE, "requested_ref": p.MAINTENANCE["commit"], "runtime_recipe": p.MAINTENANCE_RECIPE,
+                "remote_sources": {p.GITHUB: p.MAINTENANCE, p.GITLAB: p.MAINTENANCE}}
+        p.publication_source(good)
+        for key in ("commit", "tree", "lock_sha256"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "reviewed maintenance source"):
+                p.publication_source(good | {"source": p.MAINTENANCE | {key: "0" * len(p.MAINTENANCE[key])}})
+        for changed in ({"source": p.INITIAL}, {"requested_ref": "bugfixes"}, {"remote_sources": {p.GITHUB: p.MAINTENANCE}},
+                        {"runtime_recipe": p.MAINTENANCE_RECIPE | {"containerfile_sha256": "0" * 64}}):
+            with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "reviewed maintenance source"):
+                p.publication_source(good | changed)
+
 
 class EvidenceTests(unittest.TestCase):
     def setUp(self):
@@ -62,8 +75,9 @@ class EvidenceTests(unittest.TestCase):
         self.out = self.root / "verdict"
         self.context = {"companion_repository": p.COMPANION, "ci_commit": "1" * 40, "run_id": 42, "attempt": 1}
         self.ctl = self.context | {
-            "source_repository": p.GITHUB, "authoritative_repository": p.GITLAB, "source": p.INITIAL,
-            "remote_sources": {p.GITHUB: p.INITIAL, p.GITLAB: p.INITIAL}, "requested_ref": p.INITIAL["commit"],
+            "source_repository": p.GITHUB, "authoritative_repository": p.GITLAB, "source": p.MAINTENANCE,
+            "remote_sources": {p.GITHUB: p.MAINTENANCE, p.GITLAB: p.MAINTENANCE}, "requested_ref": p.MAINTENANCE["commit"],
+            "runtime_recipe": p.MAINTENANCE_RECIPE,
             "schema": {"commit": p.SCHEMA_REF, "files": p.SCHEMA_FILES},
             "harness": {"index": p.HARNESS_INDEX, "platforms": p.HARNESS_PLATFORMS},
         }
@@ -89,10 +103,12 @@ class EvidenceTests(unittest.TestCase):
             p.write_json(fixture / "harness.image.json", {"digest": p.HARNESS_PLATFORMS[arch], "architecture": arch})
             meta = {"tier": "exhaustive", "target_url": "ws://sleet:9000", "config": "/harness/config/sleet.yaml", "failed": 0}
             rows = [{"variant_id": f"type:strategy:{i}", "message_type": "type", "strategy": "strategy",
-                     "tier": "exhaustive", "expected": "accept"} for i in range(8795)]
+                     "tier": "exhaustive", "expected": "accept" if i < 260 else "reject"} for i in range(8795)]
             p.write_json(fixture / "harness.inventory.json", rows)
             p.write_json(fixture / "validation.json", {"meta": meta | {"total": 8795, "passed": 8795},
-                         "results": [row | {"passed": True, "actual": "accept", "error_code": None} for row in rows]})
+                         "results": [row | {"passed": True, "actual": row["expected"],
+                                             "error_code": None if row["expected"] == "accept" else "Invalid-Message"}
+                                     for row in rows]})
             p.write_json(fixture / "validation-failures.json", {"meta": meta | {"total": 0, "passed": 0}, "results": []})
             suite = ET.Element("testsuite", tests="72", failures="0", errors="0", skipped="0")
             for i in range(72):
@@ -106,7 +122,6 @@ class EvidenceTests(unittest.TestCase):
             (fixture / "THIRD_PARTY_LICENSES.html").write_text("fixture license")
             (fixture / "logs/broker.log").write_text("fixture broker log")
             p.write_json(fixture / "trivy-db.json", {"VulnerabilityDB": {"UpdatedAt": "fixture"}})
-            p.write_json(fixture / "container-scan.json", {"Results": [{"Target": "fixture"}]})
             for kind in ("builder", "runtime"):
                 self.image_files(fixture, kind, arch)
                 raw, child, entries = child_evidence(fixture, kind, arch)
@@ -122,6 +137,8 @@ class EvidenceTests(unittest.TestCase):
             (pulled / "harness-schema.sha256").write_text("fixture schema")
             for path in (fixture, pulled):
                 (path / "runtime-server.toml").write_text("fixture config")
+                p.write_json(path / "runtime-filesystem.json", {key: "a" * 64 for key in FILES})
+            self.runtime_rpms(fixture, arch)
         images = {}
         for kind, entries in descriptors.items():
             path = shared / f"{kind}.index.json"
@@ -159,13 +176,35 @@ class EvidenceTests(unittest.TestCase):
         config_desc = p.read_json(manifest)["config"]
         p.write_json(root / f"{kind}.content.json", {"manifest_digest": image_digest, "platform": arch,
                      "pulled_config_id": config_desc["digest"], "blobs": [config_desc, {"digest": layer, "size": 1}]})
+        runtime_config = {"Env": sorted(MICRO_ENV), "User": "1000", "WorkingDir": "/opt/sleet", "Entrypoint": ["sleet"],
+                          "Healthcheck": {"Test": HEALTH_TEST, "Interval": 10_000_000_000, "Timeout": 3_000_000_000, "Retries": 3}}
         p.write_json(root / f"{kind}.inspect.json", {"Architecture": arch, "schema_files": p.SCHEMA_FILES,
                      "Os": "linux", "Id": config_desc["digest"], "RootFS": {"Layers": [layer]},
-                     "release_sha256": "c" * 64, "config": {"Healthcheck": {"Test": HEALTH_TEST}}})
+                      "release_sha256": "c" * 64, "config": runtime_config if kind == "runtime" else {}})
         cdx = root / f"{kind}.cdx.json"
         p.write_json(cdx, {"bomFormat": "CycloneDX", "specVersion": "1.6", "components": ["fixture"]})
         p.write_json(root / f"{kind}.sbom.json", {"architecture": arch, "image_digest": image_digest,
                      "sha256": p.digest(cdx.read_bytes()), "components": 1})
+
+    @staticmethod
+    def runtime_rpms(path, arch):
+        machine = RPM_ARCH[arch]
+        before = {"almalinux-release": ("0:10.3-15.el10", machine), "gpg-pubkey": ("0:c2a1e572-668fe8ef", "(none)"),
+                  **{pkg: (BEFORE, machine) for pkg in GLIBC}}
+        after = before | {pkg: (AFTER, machine) for pkg in GLIBC}
+        (path / "logs/runtime_build.log").write_text("\n".join(
+            f"Runtime RPM inventory {phase} update:\n" + "".join(f"{n}\t{v}\t{a}\n" for n, (v, a) in sorted(rows.items()))
+            for phase, rows in (("before", before), ("after", after))))
+        ref = f"127.0.0.1:5500/sleet/runtime@{p.read_json(path / 'runtime.image.json')['digest']}"
+        packages = []
+        for name, (evr, rpmarch) in after.items():
+            version, release = evr.removeprefix("0:").split("-", 1)
+            packages.append({"Name": name, "Version": version, "Release": release, "AnalyzedBy": "rpm",
+                             "Arch": "None" if rpmarch == "(none)" else rpmarch})
+        p.write_json(path / "container-scan.json", {"ArtifactName": ref, "Metadata": {"OS": {"Family": "alma", "Name": "10.3"},
+                     "ImageID": p.read_json(path / "runtime.manifest.json")["config"]["digest"], "RepoDigests": [ref]},
+                     "Results": [{"Type": "alma", "Class": "os-pkgs", "Packages": packages}]})
+        p.write_json(path / "runtime-rpms.json", rpm_report(path, arch))
 
     def verify(self, statuses=None):
         return v.verify(self.root, self.out, self.context, statuses or ["success"] * 5)
@@ -175,6 +214,50 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(result["architecture"].keys(), v.MACHINES.keys())
         self.assertEqual(len(result["indexes"]["runtime"]["children"]), 2)
         self.assertEqual(result["disposition"], "READY_FOR_INDEPENDENT_REVIEW")
+        self.assertEqual(result["architecture"]["arm64"]["harness"]["actual_outcomes"], {"accept": 260, "reject": 8535})
+
+    def test_runtime_rpm_transaction_or_scan_mismatch(self):
+        path = self.root / "native-arm64/logs/runtime_build.log"
+        snapshot = path.read_text()
+        path.write_text(snapshot.replace(f"glibc\t{AFTER}", f"glibc\t{BEFORE}"))
+        with self.assertRaisesRegex(ValueError, "unexpected Micro RPM changes"):
+            self.verify()
+        path.write_text(snapshot)
+        scan_path = self.root / "native-arm64/container-scan.json"
+        scan = p.read_json(scan_path)
+        scan["Results"][0]["Packages"].pop()
+        p.write_json(scan_path, scan)
+        with self.assertRaisesRegex(ValueError, "scanned runtime RPM inventory differs"):
+            self.verify()
+
+    def test_runtime_remediation_evidence_is_required(self):
+        path = self.root / "native-arm64/runtime-rpms.json"
+        original = p.read_json(path)
+        path.unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.verify()
+        p.write_json(path, original)
+        path = self.root / "pulled-arm64/runtime-filesystem.json"
+        p.write_json(path, p.read_json(path) | {FILES[0]: "b" * 64})
+        with self.assertRaisesRegex(ValueError, "pulled Micro filesystem evidence differs"):
+            self.verify()
+
+    def test_runtime_scan_child_mismatch(self):
+        scan_path = self.root / "native-arm64/container-scan.json"
+        p.write_json(scan_path, p.read_json(scan_path) | {"ArtifactName": "unrelated-image"})
+        with self.assertRaisesRegex(ValueError, "runtime scan is not bound"):
+            self.verify()
+
+    def test_runtime_environment_and_health_timing_are_required(self):
+        path = self.root / "native-amd64/runtime.inspect.json"
+        original = p.read_json(path)
+        config = original["config"]
+        changes = ({"Env": ["SLEET_METRICS_PORT=21312"]},
+                   {"Healthcheck": config["Healthcheck"] | {"Retries": 1}})
+        for change in changes:
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "runtime environment|health-check timing"):
+                p.write_json(path, original | {"config": config | change})
+                self.verify()
 
     def test_wrong_source_across_jobs(self):
         path = self.root / "native-arm64/context.json"
@@ -333,7 +416,8 @@ class EvidenceTests(unittest.TestCase):
         for prefix in ("native", "pulled"):
             path = self.root / f"{prefix}-amd64/runtime.inspect.json"
             info = p.read_json(path)
-            p.write_json(path, info | {"config": {"Healthcheck": {"Test": ["NONE"]}}})
+            info["config"]["Healthcheck"]["Test"] = ["NONE"]
+            p.write_json(path, info)
         with self.assertRaisesRegex(ValueError, "runtime health metadata"):
             self.verify()
         path = self.root / "native-amd64/builder.sbom.json"
