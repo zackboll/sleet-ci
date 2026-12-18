@@ -68,13 +68,27 @@ class ControllerTests(unittest.TestCase):
                 p.publication_source(good | changed)
 
 
-class EvidenceTests(unittest.TestCase):
+def harness_fixture():
+    rows = [{"variant_id": f"type:strategy:{i}", "message_type": "type", "strategy": "strategy",
+             "tier": "exhaustive", "expected": "accept" if i < 260 else "reject"} for i in range(8795)]
+    suite = ET.Element("testsuite", tests="72", failures="0", errors="0", skipped="0")
+    for i in range(72):
+        ET.SubElement(suite, "testcase", classname="tests.cert.test_fixture", name=f"case-{i}")
+    pins = {"VARIANT_INVENTORY": v.inventory_hash(v.variant_identities(rows)),
+            "CERT_INVENTORY": v.inventory_hash(sorted((c.get("classname"), c.get("name")) for c in suite))}
+    return rows, suite, pins
+
+
+class EvidenceFixture:
+    def campaign(self):
+        return {"companion_repository": p.COMPANION, "ci_commit": "1" * 40, "run_id": 42, "attempt": 1}
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.out = self.root / "verdict"
-        self.context = {"companion_repository": p.COMPANION, "ci_commit": "1" * 40, "run_id": 42, "attempt": 1}
+        self.context = self.campaign()
         p.write_json(self.root / "package-preflight/preflight.json", {
             "campaign": self.context, "operation": "read-full", "passed": True, "standalone_run_id": 41,
             "packages": {kind: {"package": expected_package(kind), "tag": SETUP_TAG,
@@ -98,6 +112,11 @@ class EvidenceTests(unittest.TestCase):
         p.write_json(sec / "iac.json", {"Results": [{"Target": "Containerfile"}]})
         shared = self.root / "shared"
         descriptors = {kind: [] for kind in KINDS}
+        rows, suite, pins = harness_fixture()
+        for name, value in pins.items():
+            patcher = patch.object(v, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         for arch, (machine, github_arch) in v.MACHINES.items():
             fixture = self.root / f"native-{arch}"
             self.result_files(fixture, v.NATIVE)
@@ -108,23 +127,13 @@ class EvidenceTests(unittest.TestCase):
             shutil.copyfile(fixture / "context.json", pulled / "context.json")
             p.write_json(fixture / "harness.image.json", {"digest": p.HARNESS_PLATFORMS[arch], "architecture": arch})
             meta = {"tier": "exhaustive", "target_url": "ws://sleet:9000", "config": "/harness/config/sleet.yaml", "failed": 0}
-            rows = [{"variant_id": f"type:strategy:{i}", "message_type": "type", "strategy": "strategy",
-                     "tier": "exhaustive", "expected": "accept" if i < 260 else "reject"} for i in range(8795)]
             p.write_json(fixture / "harness.inventory.json", rows)
             p.write_json(fixture / "validation.json", {"meta": meta | {"total": 8795, "passed": 8795},
                          "results": [row | {"passed": True, "actual": row["expected"],
                                              "error_code": None if row["expected"] == "accept" else "Invalid-Message"}
                                      for row in rows]})
             p.write_json(fixture / "validation-failures.json", {"meta": meta | {"total": 0, "passed": 0}, "results": []})
-            suite = ET.Element("testsuite", tests="72", failures="0", errors="0", skipped="0")
-            for i in range(72):
-                ET.SubElement(suite, "testcase", classname="tests.cert.test_fixture", name=f"case-{i}")
             ET.ElementTree(suite).write(fixture / "junit.xml")
-            for name, value in (("VARIANT_INVENTORY", v.inventory_hash(v.variant_identities(rows))),
-                                ("CERT_INVENTORY", v.inventory_hash(sorted((c.get("classname"), c.get("name")) for c in suite)))):
-                patcher = patch.object(v, name, value)
-                patcher.start()
-                self.addCleanup(patcher.stop)
             (fixture / "THIRD_PARTY_LICENSES.html").write_text("fixture license")
             (fixture / "logs/broker.log").write_text("fixture broker log")
             p.write_json(fixture / "trivy-db.json", {"VulnerabilityDB": {"UpdatedAt": "fixture"}})
@@ -215,6 +224,8 @@ class EvidenceTests(unittest.TestCase):
         return v.terminal_verdict(self.root, self.out, self.context, ["success"] * 6 if statuses is None else statuses,
                                   standalone_run="41", download_result="success")
 
+
+class EvidenceTests(EvidenceFixture, unittest.TestCase):
     def test_complete_case(self):
         result = self.verify()
         self.assertEqual(result["architecture"].keys(), v.MACHINES.keys())

@@ -2,20 +2,22 @@
 
 This public companion qualifies immutable Git commits from [the Sleet GitHub mirror](https://github.com/zackboll/sleet). The [GitLab fork](https://gitlab.com/zackboll/sleet) remains authoritative (project `88732916`, push mirror `4195212`, keep divergent refs enabled). Changes to this repository neither change Sleet refs nor approve, adopt, or merge Sleet revisions. Open-Arsenal has not accepted this evidence as a replacement for its GitLab checks.
 
-## Run and recover
+## Integrated baseline
 
-Dispatch **Qualify Sleet** on the companion ref that contains the reviewed workflow (currently PR #1's `sleet-github-003r1`). Complete the [R4 private-package setup and standalone hosted preflight](docs/qualification-r4.md) on that revision before selecting `full`. The full run rechecks private package identity and access before starting builds. Enter the exact reviewed, mirrored Sleet commit in `source_sha`, not a branch name. The workflow independently verifies the commit, tree, lockfile, parent and Containerfile on both hosts, checks the pinned UCI and harness, and hands the same source identity to both native runners and the scanner. See the [R3 source and runtime contract](docs/qualification-r3.md). All source checkouts are detached and use `persist-credentials: false`.
+[Companion PR #1](https://github.com/zackboll/sleet-ci/pull/1) is merged into `main`. [Sleet MR !3](https://gitlab.com/zackboll/sleet/-/merge_requests/3) is merged into the authoritative GitLab fork's `bugfixes` and the merge commit is present on the GitHub mirror. The [frozen campaign](https://github.com/zackboll/sleet-ci/actions/runs/50233213877/attempts/1) ran before those merges:
 
-```sh
-gh workflow run qualify.yml --repo zackboll/sleet-ci --ref sleet-github-003r1 \
-  -f mode=full -f package_preflight_run=VERIFIED_PREFLIGHT_RUN_ID \
-  -f source_sha=bb69f424c466a1f4fb2280e1bd8d6970d7ff2436
-gh run list --repo zackboll/sleet-ci --workflow qualify.yml --limit 5
-gh run watch RUN_ID --repo zackboll/sleet-ci --exit-status
-gh run download RUN_ID --repo zackboll/sleet-ci --dir "$HOME/sleet-github-003-evidence/RUN_ID"
-```
+| Repository | Frozen qualified input | Resulting merge commit | Identical tree within that repository |
+| --- | --- | --- | --- |
+| Companion | `f57ceb5313d4a7411953258b09c452a1f9608c87` | `a45bfae9398cf30e0aab80f99c7eb68f9dc76df7` | `3e622759a053b7561a69195826dd145ca59f5819` |
+| Sleet | `bb69f424c466a1f4fb2280e1bd8d6970d7ff2436` | `2887c154a1a73af60f41618b07fa822207447463` | `937cfb3615fa6b8ecc25903c2cf32ccf43f3d684` |
 
-Retry via a fresh manual dispatch, or **Re-run all jobs** for the same companion revision. Do not rerun only failed jobs: evidence is bound to the attempt. Download logs and artifacts before retrying or expiry. Re-dispatch the same verified SHA periodically (e.g. monthly) to reevaluate current RustSec and Trivy data, base image tags, and other external inputs. To replay a prior run faithfully, use its companion SHA, source SHA and recorded external identities; online feeds and distro packages may no longer be byte-identical.
+Each merge retains the frozen commit as its second parent. Identical trees do not make the commits interchangeable. The frozen verdict binds the original commits, and publication policy still allows only the exact reviewed Sleet source, not the Sleet merge SHA. The [native GitLab post-merge pipeline](https://gitlab.com/zackboll/sleet/-/pipelines/3219248675) reported `ci_quota_exceeded` before any of its ten jobs started; that is neither an executed engineering test failure nor a native pass. Neither fork integration establishes upstream acceptance or changes an OMS broker pin or engineering hold.
+
+## Archive and recover
+
+Follow the [evidence archival and recovery guide](docs/evidence-archival.md) to preserve raw Actions ZIPs, metadata and the frozen verifier before expiry. Use `python3 scripts/verify_archive.py --help` for offline verification. It checks archive hashes and identities, runs the exact historical verifier, and compares the replayed verdict and log byte-for-byte with the originals. A replay is not a fresh hosted qualification.
+
+For a **separately authorized** future hosted campaign, use a GitHub branch or tag that resolves to the exact reviewed companion commit, check the resolved SHA before dispatch and confirm `head_sha` afterward. Do not rely on a moving branch, the old PR head ref, or a same-tree merge SHA as a substitute for the reviewed identity. Reuse neither the frozen standalone preflight ID on a different companion commit nor a subset of an earlier attempt. Follow the [R4 private-package preflight contract](docs/qualification-r4.md) without repeating the completed package creation setup. Enter the exact reviewed, mirrored Sleet commit in `source_sha`. See the [R3 source and runtime contract](docs/qualification-r3.md) for the two-host identity checks, pinned UCI and harness, and detached source checkout rules.
 
 ## Jobs and requirement crosswalk
 
@@ -32,7 +34,7 @@ Local CI development: `make check` runs unit tests, Bash syntax validation and c
 
 ## Evidence, visibility, and cost
 
-Use `controller-ATTEMPT/controller.json`, `native-{amd64,arm64}-ATTEMPT`, `security-ATTEMPT`, `shared-ATTEMPT`, `pulled-{amd64,arm64}-ATTEMPT` and `verdict-ATTEMPT` together. Controller records the two Git identities, CI SHA, run and attempt, schema and harness. Native artifacts contain measured tools, per-command real exits (`results/`), logs, license HTML, image metadata, RPM and scan evidence. Fresh-pull artifacts contain preflight, broker logs, JUnit, and validation reports. `validate` or `gate` alone does not pass: direct `audit` and `deny` must both be zero, with advisory DB commits in `logs/advisory_db.log`. Runtime Trivy DB metadata is retained separately. Only a successful hosted workflow with `verdict.json` for the exact campaign has passed the companion checks. A failed source check, external failure and tool/runner failure are distinct even when Actions shows `failure` for all three.
+Use `package-preflight-ATTEMPT`, `controller-ATTEMPT`, `native-{amd64,arm64}-ATTEMPT`, `security-ATTEMPT`, `shared-ATTEMPT`, `pulled-{amd64,arm64}-ATTEMPT` and `verdict-ATTEMPT` together. Controller records the two Git identities, CI SHA, run and attempt, schema and harness. Native artifacts contain measured tools, per-command real exits (`results/`), logs, license HTML, image metadata, RPM and scan evidence. Fresh-pull artifacts contain preflight, broker logs, JUnit, and validation reports. `validate` or `gate` alone does not pass: direct `audit` and `deny` must both be zero, with advisory DB commits in `logs/advisory_db.log`. Runtime Trivy DB metadata is retained separately. Only a successful hosted workflow with `verdict.json` for the exact campaign has passed the companion checks. A failed source check, external failure and tool/runner failure are distinct even when Actions shows `failure` for all three.
 
 Evidence includes raw Docker schema 2 child manifests/configs and raw GHCR list bytes, all with SHA-256 bindings. The dedicated GHCR lists are pulled by digest on fresh native hosts. Layer diff IDs and the exact config ID link built and selected filesystems; Docker schema 2 retains runtime health metadata. Large content is transferred separately via bounded Actions cache entries from reviewed public inputs only. There is no production publication; do not put proprietary inputs or credentials in this workflow. See the [003R2 storage policy](docs/qualification-r2.md).
 
