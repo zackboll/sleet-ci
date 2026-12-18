@@ -161,7 +161,7 @@ def assemble(children):
     return {"schemaVersion": 2, "mediaType": INDEX_MEDIA, "manifests": children}
 
 
-def verify_package(kind):
+def verify_package(kind, *, linked=True):
     expected = expected_package(kind)
     name = expected["name"]
     env = {**os.environ, "GH_TOKEN": os.environ["GHCR_TOKEN"]}
@@ -169,17 +169,20 @@ def verify_package(kind):
         response = subprocess.run(["gh", "api", endpoint], env=env, capture_output=True, timeout=60)
         if response.returncode == 0:
             document = json.loads(response.stdout)
-            return check_package_metadata(kind, document)
+            return check_package_metadata(kind, document, linked=linked)
     raise ValueError(f"{name}: package metadata not accessible to companion GITHUB_TOKEN (missing or access denied)")
 
 
-def check_package_metadata(kind, document):
+def check_package_metadata(kind, document, *, linked=True):
     expected = expected_package(kind)
+    if not linked:
+        expected["repository"] = None
     actual = {"name": document.get("name"), "visibility": document.get("visibility"),
               "owner": (document.get("owner") or {}).get("login"),
               "repository": (document.get("repository") or {}).get("full_name")}
     for key, value in expected.items():
-        observed = actual[key] if key == "visibility" and actual[key] in ("public", "private", "internal") else "missing or unexpected"
+        observed = (actual[key] if key == "visibility" and actual[key] in ("public", "private", "internal")
+                    else "missing or unexpected")
         require(actual[key] == value, f"{expected['name']}: expected package {key} {value}; got {observed}")
     return expected
 

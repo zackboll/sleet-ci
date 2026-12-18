@@ -10,10 +10,12 @@ on:
         options:
           - verify-packages
           - reproduce-package-creation
-          - seed-packages
           - full
       source_sha:
         description: Exact reviewed Sleet maintenance commit (required for full only)
+        type: string
+      package_preflight_run:
+        description: Successful standalone verify-packages run ID (required for full only)
         type: string
 
 permissions:
@@ -44,7 +46,6 @@ jobs:
           set -o pipefail
           case "$MODE" in
             reproduce-package-creation) operation=reproduce ;;
-            seed-packages) operation=seed ;;
             verify-packages) operation=write ;;
             *) exit 2 ;;
           esac
@@ -67,6 +68,7 @@ jobs:
     permissions:
       contents: read
       packages: read
+      actions: read
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
@@ -74,10 +76,14 @@ jobs:
       - name: Verify package metadata, read access and anonymous denial
         env:
           GHCR_TOKEN: ${{ github.token }}
+          MODE: ${{ inputs.mode }}
+          PACKAGE_PREFLIGHT_RUN: ${{ inputs.package_preflight_run }}
         run: |
           set -o pipefail
           mkdir -p package-preflight
-          python3 scripts/package_setup.py read package-preflight/preflight.json 2>&1 | tee package-preflight/preflight.log
+          operation=read
+          if [[ "$MODE" == full ]]; then operation=read-full; fi
+          python3 scripts/package_setup.py "$operation" package-preflight/preflight.json 2>&1 | tee package-preflight/preflight.log
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ !cancelled() }}
         with:

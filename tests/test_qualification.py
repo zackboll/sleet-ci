@@ -76,7 +76,7 @@ class EvidenceTests(unittest.TestCase):
         self.out = self.root / "verdict"
         self.context = {"companion_repository": p.COMPANION, "ci_commit": "1" * 40, "run_id": 42, "attempt": 1}
         p.write_json(self.root / "package-preflight/preflight.json", {
-            "campaign": self.context, "operation": "read", "passed": True,
+            "campaign": self.context, "operation": "read-full", "passed": True, "standalone_run_id": 41,
             "packages": {kind: {"package": expected_package(kind), "tag": SETUP_TAG,
                                 "manifest": setup_fixture("amd64")[1]["digest"], "anonymous_denial": 403} for kind in KINDS},
         })
@@ -345,7 +345,7 @@ class EvidenceTests(unittest.TestCase):
         path.unlink()
         with self.assertRaises(FileNotFoundError):
             self.verify()
-        for change in ({"campaign": self.context | {"attempt": 2}}, {"passed": False},
+        for change in ({"campaign": self.context | {"attempt": 2}}, {"passed": False}, {"standalone_run_id": None},
                        {"packages": {"builder": data["packages"]["builder"]}}):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, "package preflight"):
                 p.write_json(path, data | change)

@@ -34,7 +34,7 @@ class PackageSetupTests(unittest.TestCase):
 
     def test_fixture_only_contains_synthetic_marker(self):
         for arch in shared.ARCHES:
-            manifest, descriptor, ((config_entry, config), (layer_entry, layer)) = setup.fixture(arch)
+            manifest, descriptor, ((config_entry, config), (layer_entry, layer)) = setup.fixture(arch, linked=True)
             self.assertEqual(descriptor["digest"], shared.manifest_identity(manifest))
             self.assertEqual(config_entry["digest"], shared.manifest_identity(config))
             self.assertEqual(layer_entry["digest"], shared.manifest_identity(layer))
@@ -45,6 +45,8 @@ class PackageSetupTests(unittest.TestCase):
             with tarfile.open(fileobj=io.BytesIO(layer), mode="r:gz") as archive:
                 self.assertEqual(archive.getnames(), ["registry-setup-marker.txt"])
                 self.assertIn(b"No Sleet data.", archive.extractfile("registry-setup-marker.txt").read())
+            _, _, ((_, unlinked), _) = setup.fixture(arch)
+            self.assertEqual(json.loads(unlinked)["config"], {"Labels": {}})
 
     def test_anonymous_success_and_infrastructure_errors_are_not_denial(self):
         with patch.object(setup, "Registry") as registry:
@@ -85,3 +87,23 @@ class PackageSetupTests(unittest.TestCase):
             self.assertEqual(result, {"amd64": {"child": "fixture"}})
             write.assert_called_once()
             registry.return_value.put_manifest.assert_not_called()
+
+    def test_owner_seed_refuses_hosted_and_unattended_execution(self):
+        with patch.object(setup.sys.stdin, "isatty", return_value=True), patch.dict(setup.os.environ, {"GITHUB_ACTIONS": "true"}), \
+                patch.object(setup.getpass, "getpass") as password:
+            with self.assertRaisesRegex(ValueError, "outside GitHub Actions"):
+                setup.owner_seed()
+            password.assert_not_called()
+
+    def test_full_gate_requires_the_exact_standalone_run(self):
+        campaign = {"run_id": 42, "ci_commit": "1" * 40}
+        run = {"id": 41, "run_attempt": 1, "head_sha": campaign["ci_commit"], "event": "workflow_dispatch",
+               "path": ".github/workflows/qualify.yml", "repository": {"full_name": shared.REPOSITORY},
+               "conclusion": "success", "status": "completed"}
+        jobs = [{"name": job, "conclusion": "success"} for job in setup.STANDALONE_JOBS]
+        setup.check_standalone(campaign, run, jobs)
+        for change in ({"id": 42}, {"run_attempt": 2}, {"head_sha": "a" * 40}, {"conclusion": "failure"}):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "successful standalone"):
+                setup.check_standalone(campaign, run | change, jobs)
+        with self.assertRaisesRegex(ValueError, "successful standalone"):
+            setup.check_standalone(campaign, run, jobs[:1])

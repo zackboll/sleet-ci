@@ -8,7 +8,8 @@ Dispatch **Qualify Sleet** on the companion ref that contains the reviewed workf
 
 ```sh
 gh workflow run qualify.yml --repo zackboll/sleet-ci --ref sleet-github-003r1 \
-  -f mode=full -f source_sha=bb69f424c466a1f4fb2280e1bd8d6970d7ff2436
+  -f mode=full -f package_preflight_run=VERIFIED_PREFLIGHT_RUN_ID \
+  -f source_sha=bb69f424c466a1f4fb2280e1bd8d6970d7ff2436
 gh run list --repo zackboll/sleet-ci --workflow qualify.yml --limit 5
 gh run watch RUN_ID --repo zackboll/sleet-ci --exit-status
 gh run download RUN_ID --repo zackboll/sleet-ci --dir "$HOME/sleet-github-003-evidence/RUN_ID"
