@@ -3,7 +3,7 @@
 import argparse
 from pathlib import Path
 
-from provenance import INITIAL, MAINTENANCE, git, publication_source, read_json, require, write_json
+from provenance import INITIAL, MAINTENANCE, git, publication_source, qualification_profile, read_json, require, write_json
 
 
 SAST = ("rules.args", "sleet/src/main.rs", 393, 43, 393, 59)
@@ -16,6 +16,8 @@ def finding_key(item):
 
 
 def scan_gate(path, ctl):
+    if "profile" in ctl or "scope" in ctl:
+        qualification_profile(ctl)
     def raw_status(name):
         return int((path / "results" / f"{name}_raw").read_text())
 

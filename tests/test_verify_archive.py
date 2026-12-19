@@ -28,10 +28,10 @@ class OfflineArchiveTests(EvidenceFixture, unittest.TestCase):
         scripts = self.companion / "scripts"
         shutil.copytree(REPO / "scripts", scripts, ignore=shutil.ignore_patterns("__pycache__"))
         # Freeze the existing verifier with fixture-specific harness identities only.
-        verifier = scripts / "verdict.py"
+        verifier = scripts / "profiles.py"
         text = verifier.read_text()
         for name, digest in harness_fixture()[2].items():
-            text, count = re.subn(f'(?m)^{name} = "[a-f0-9]+"$', f'{name} = "{digest}"', text)
+            text, count = re.subn(rf'\b{name.lower()}="[a-f0-9]+"', f'{name.lower()}="{digest}"', text)
             self.assertEqual(count, 1)
         verifier.write_text(text)
         p.git(self.companion, "init", "-q")

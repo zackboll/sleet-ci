@@ -2,6 +2,8 @@
 set -uo pipefail
 output=/evidence
 bad=0
+[[ $# == 4 ]] || exit 2
+rust=$1 audit_version=$2 deny_version=$3 about_version=$4
 run() {
     local name=$1 code=0 status
     shift
@@ -23,8 +25,8 @@ builder_environment() {
 versions() {
     git --version && make --version && python3 --version && rustc -Vv && cargo -V && \
         cargo fmt --version && cargo clippy --version && cargo audit --version && cargo deny --version && cargo about --version && \
-        [[ $(rustc -V) == 'rustc 1.95.0 '* && $(cargo audit --version) == 'cargo-audit-audit 0.22.1' && \
-           $(cargo deny --version) == 'cargo-deny 0.19.4' && $(cargo about --version) == 'cargo-about 0.9.0' ]]
+        [[ $(rustc -V) == "rustc $rust "* && $(cargo audit --version) == "cargo-audit-audit $audit_version" && \
+           $(cargo deny --version) == "cargo-deny $deny_version" && $(cargo about --version) == "cargo-about $about_version" ]]
 }
 audit_databases() {
     local p found_audit=0 found_deny=0

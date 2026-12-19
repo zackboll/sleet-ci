@@ -2,16 +2,13 @@
 
 import re
 
+from profiles import CURRENT, HISTORICAL, PROFILES
 from provenance import digest, read_json, require
 
 RPM_ARCH = {"amd64": "x86_64", "arm64": "aarch64"}
 GLIBC = {"glibc", "glibc-common", "glibc-minimal-langpack"}
-BEFORE = "0:2.39-147.el10_3.alma.1"
-AFTER = "0:2.39-147.el10_3.2.alma.1"
-MICRO_ENV = {
-    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-    "SLEET_METRICS_PORT=21312",
-}
+FROZEN = PROFILES[HISTORICAL]
+BEFORE, AFTER, MICRO_ENV = FROZEN.glibc_before, FROZEN.glibc_after, set(FROZEN.runtime_env)
 FILES = (
     "/usr/lib/os-release",
     "/usr/share/licenses/almalinux-release/LICENSE",
@@ -22,14 +19,19 @@ FILES = (
 TOOLS = "dnf dnf-3 dnf5 microdnf rpm rpmdb rpmkeys rpmquery rpmverify yum".split()
 
 
-def runtime_config(config):
-    require(len(config["Env"]) == len(MICRO_ENV) and set(config["Env"]) == MICRO_ENV,
+def check_health(health, profile):
+    require(profile.id == HISTORICAL or health["Test"] == list(profile.health_test), "incorrect runtime health metadata: command changed")
+    require((health["Interval"], health["Timeout"], health["Retries"], health.get("StartPeriod", 0),
+             health.get("StartInterval", 0)) == (profile.health_interval * 10**9, 3 * 10**9, 3, profile.health_start * 10**9, 0),
+            "runtime health-check timing changed")
+
+
+def runtime_config(config, profile=FROZEN):
+    require(len(config["Env"]) == len(profile.runtime_env) and set(config["Env"]) == set(profile.runtime_env),
             "runtime environment differs from the reviewed Micro contract")
     require(config["User"] == "1000" and config["WorkingDir"] == "/opt/sleet"
             and config["Entrypoint"] == ["sleet"] and not config.get("Cmd"), "wrong runtime startup configuration")
-    health = config["Healthcheck"]
-    require((health["Interval"], health["Timeout"], health["Retries"]) == (10_000_000_000, 3_000_000_000, 3),
-            "runtime health-check timing changed")
+    check_health(config["Healthcheck"], profile)
 
 
 def filesystem(podman, ref, arch):
@@ -80,9 +82,15 @@ def filesystem_check(files):
             "missing runtime filesystem evidence")
 
 
-def rpm_report(path, arch):
+def qualification_repository(kind, registry):
+    require(kind in ("builder", "runtime") and re.fullmatch(r"127\.0\.0\.1:[1-9][0-9]{0,4}", registry)
+            and int(registry.rsplit(":", 1)[1]) <= 65535, "expected a loopback qualification registry")
+    return f"{registry}/sleet/{kind}"
+
+
+def rpm_report(path, arch, profile=FROZEN, registry="127.0.0.1:5500"):
     config = read_json(path / "runtime.inspect.json")["config"]
-    runtime_config(config)
+    runtime_config(config, profile)
     files = read_json(path / "runtime-filesystem.json")
     filesystem_check(files)
     build = (path / "logs/runtime_build.log").read_text()
@@ -91,15 +99,24 @@ def rpm_report(path, arch):
     machine = RPM_ARCH[arch]
     require(before.get("almalinux-release") == ["0:10.3-15.el10", machine] and
             before.get("gpg-pubkey") == ["0:c2a1e572-668fe8ef", "(none)"], "wrong Micro release or RPM signing key")
-    require(all(before.get(pkg) == [BEFORE, machine] for pkg in GLIBC), "unexpected original glibc identities")
-    require(after == before | {pkg: [AFTER, machine] for pkg in GLIBC}, "unexpected Micro RPM changes")
+    require(all(before.get(pkg) == [profile.glibc_before, machine] for pkg in GLIBC), "unexpected original glibc identities")
+    require(after == before | {pkg: [profile.glibc_after, machine] for pkg in GLIBC}, "unexpected Micro RPM changes")
+    if profile.id == CURRENT:
+        require(all(row[1] in (machine, "noarch") for name, row in before.items() if name != "gpg-pubkey"),
+                "foreign architecture in Micro inventory")
+        for line in ("/etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux-10: OK",
+                     f"Verified glibc glibc-common glibc-minimal-langpack updated to {profile.glibc_after} on {machine}"):
+            require(build.splitlines().count(line) == 1, f"missing or ambiguous signed-transaction evidence: {line}")
     scan_file = path / "container-scan.json"
     scan = read_json(scan_file)
     child = read_json(path / "runtime.image.json")["digest"]
-    ref = f"127.0.0.1:5500/sleet/runtime@{child}"
+    manifest = path / "runtime.manifest.json"
+    if profile.id == CURRENT:
+        require(child == "sha256:" + digest(manifest.read_bytes()), "wrong runtime child manifest")
+    ref = f"{qualification_repository('runtime', registry)}@{child}"
     meta = scan["Metadata"]
     require(scan["ArtifactName"] == ref and ref in meta["RepoDigests"]
-            and meta["ImageID"] == read_json(path / "runtime.manifest.json")["config"]["digest"],
+            and meta["ImageID"] == read_json(manifest)["config"]["digest"],
             "runtime scan is not bound to the qualified image")
     require(meta["OS"]["Family"] == "alma" and meta["OS"]["Name"] == "10.3", "unexpected runtime scan OS")
     packages, = [row["Packages"] for row in scan["Results"] if row["Class"] == "os-pkgs" and row["Type"] == "alma"]
@@ -113,3 +130,23 @@ def rpm_report(path, arch):
     return {"architecture": arch, "runtime_child": child, "scan_sha256": digest(scan_file.read_bytes()),
             "release": "AlmaLinux 10.3", "before": before, "after": after, "files": files,
             "package_manager_commands_absent": TOOLS}
+
+
+def sbom_binding(path, kind, arch, image, profile=FROZEN, registry="127.0.0.1:5500"):
+    cdx = path / f"{kind}.cdx.json"
+    bom = read_json(cdx)
+    require(bom["bomFormat"] == "CycloneDX" and bom["specVersion"] == "1.6" and bom["components"],
+            "expected a nonempty CycloneDX 1.6 inventory")
+    if profile.id == CURRENT:
+        subject = bom["metadata"]["component"]
+        require(re.fullmatch(r"sha256:[0-9a-f]{64}", image) and subject["type"] == "container"
+                and subject["name"] == qualification_repository(kind, registry)
+                and subject["version"] == image, "wrong SBOM subject manifest")
+        if kind == "runtime":
+            for pkg in GLIBC:
+                matches = [c for c in bom["components"] if c["name"] == pkg and c.get("purl", "").startswith("pkg:rpm/")]
+                require(len(matches) == 1 and matches[0]["version"] == profile.glibc_after.removeprefix("0:")
+                        and f"arch={RPM_ARCH[arch]}" in matches[0]["purl"].partition("?")[2].split("&"),
+                        f"wrong SBOM RPM identity: {pkg}")
+    return {"architecture": arch, "image_digest": image, "sha256": digest(cdx.read_bytes()),
+            "components": len(bom["components"])}

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run on a disposable GitHub-hosted runner, never on a development workstation.
+# Run on a disposable native runner or in an explicitly isolated local Podman store.
 set -Eeuo pipefail
 
 : "${QUAL_ARCH:?}" "${RUNNER_TEMP:?}" "${RUNNER_OS:?}" "${RUNNER_ARCH:?}"
@@ -15,11 +15,14 @@ registry=127.0.0.1:5500
 builder=localhost/sleet-ci/builder:qualified
 runtime=localhost/sleet-ci/runtime:qualified
 py=(python3 "$ci/scripts/native_evidence.py" "$ctl" "$ev" "$QUAL_ARCH")
+builder_args=()
+runtime_args=()
+registry_owned=0
 
 cleanup() {
     local status=$?
     set +e
-    podman rm -f sleet-registry-qualification >/dev/null 2>&1 || :
+    if ((registry_owned)); then podman rm -f sleet-registry-qualification >/dev/null 2>&1 || :; fi
     rm -rf -- "$tmp"
     disk after-cleanup
     exit "$status"
@@ -52,7 +55,9 @@ registry_up() {
     podman run --detach --rm --name sleet-registry-qualification \
         -e REGISTRY_STORAGE_FILESYSTEM_ROOTDIRECTORY=/var/lib/registry \
         -v "$tmp/registry:/var/lib/registry" \
-        -p "$registry:5000" "$registry_image" && wait_http
+        -p "$registry:5000" "$registry_image" || return
+    registry_owned=1
+    wait_http
 }
 
 registry_blob() {
@@ -108,12 +113,31 @@ tools() {
 trap cleanup EXIT
 disk initial
 python3 "$ci/scripts/provenance.py" check "$ctl" "$source_dir"
-python3 - "$ctl" <<'PY'
+scope=$(python3 - "$ctl" <<'PY'
 import sys
 sys.path.insert(0, "scripts")
-from provenance import publication_source, read_json
-publication_source(read_json(sys.argv[1]))
+from provenance import qualification_profile, read_json
+ctl = read_json(sys.argv[1])
+qualification_profile(ctl)
+print(ctl.get("scope", "hosted"))
 PY
+)
+if [[ $scope == local ]]; then
+    # Names/port below are fixed. Do not use the development user's ordinary store.
+    : "${SLEET_LOCAL_ISOLATED_STORE:?local native build requires a disposable Podman store}"
+    [[ $(podman info --format '{{.Store.GraphRoot}}:{{.Host.Security.Rootless}}') == "$SLEET_LOCAL_ISOLATED_STORE:true" && $(id -u) != 0 ]]
+    [[ $SLEET_LOCAL_ISOLATED_STORE == "$RUNNER_TEMP/"* ]]
+    # Git does not record group-write bits; Containerfile COPY preserves them.
+    for path in "$source_dir/config/container/server.toml" "$source_dir"/config/services.d/*.toml; do
+        [[ $(stat -c '%a' "$path") == 644 ]] || { echo "Expected mode 0644 in detached source: $path" >&2; exit 1; }
+    done
+    [[ ! -e $ev/base-images.json ]]
+    record base_images "${py[@]}" base-images
+    base_refs=$("${py[@]}" base-refs)
+    read -r builder_base micro_base _ <<< "$base_refs"
+    builder_args=(--pull=never --build-arg "BUILD_IMAGE=$builder_base")
+    runtime_args=(--pull=never --build-arg "RUNTIME_IMAGE=$micro_base")
+fi
 "${py[@]}" init
 python3 "$ci/scripts/tools.py" --directory "$tmp/bin" syft trivy cyclonedx
 export PATH="$tmp/bin:$PATH"
@@ -122,7 +146,7 @@ record source_contract "${py[@]}" source "$source_dir"
 cp "$source_dir/LICENSE" "$ev/Sleet-LICENSE"
 cp "$source_dir/LICENSES/uci-schema/LICENSE" "$ev/UCI-LICENSE"
 label=(--label org.opencontainers.image.source=https://github.com/zackboll/sleet-ci)
-record builder_build podman build --layers=false --format docker "${label[@]}" --target builder -t "$builder" \
+record builder_build podman build --layers=false --format docker "${label[@]}" "${builder_args[@]}" --target builder -t "$builder" \
     -f "$source_dir/Containerfile" "$source_dir"
 disk builder-built
 podman image inspect "$builder" > "$tmp/builder-inspect.json"
@@ -135,14 +159,16 @@ validation=(podman run -i --rm --userns=host --user 0:0 --entrypoint /bin/bash
     "$builder")
 # A single container retains Cargo caches and its real audit DB worktrees.
 [[ $(podman info --format '{{.Host.Security.Rootless}}') == true && $(id -u) != 0 ]]
-record validate "${validation[@]}" -s < "$ci/scripts/validate.sh" || :
+pins=$("${py[@]}" builder-tools)
+read -r -a versions <<< "$pins"
+record validate "${validation[@]}" -s -- "${versions[@]}" < "$ci/scripts/validate.sh" || :
 record tracked_unchanged python3 "$ci/scripts/provenance.py" check "$ctl" "$source_dir"
 disk after-validation
 # Free only disposable output created by validation; never remove runner software.
 rm -rf -- "$source_dir/target"
 
 # Build for diagnostics even when strict source checks fail; the final verdict never treats it as qualified.
-record runtime_build podman build --layers=false --format docker "${label[@]}" --target runtime \
+record runtime_build podman build --layers=false --format docker "${label[@]}" "${runtime_args[@]}" --target runtime \
     --build-arg BUILDER_PREFIX=localhost/sleet-ci/ --build-arg BUILDER_TAG=:qualified \
     -t "$runtime" -f "$source_dir/Containerfile" "$source_dir"
 podman image inspect "$runtime" > "$ev/runtime.podman-inspect.json"
@@ -161,6 +187,7 @@ for kind in builder runtime; do
         record runtime_rpms "${py[@]}" runtime-rpms || :
     fi
     podman rm -f sleet-registry-qualification
+    registry_owned=0
     rm -rf -- "$tmp/registry"
     disk "after-$kind-catalog"
 done
