@@ -11,23 +11,15 @@ import tempfile
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from profiles import CURRENT, HISTORICAL, HARNESS_REPO, PROFILES, profile_for_controller
+
 GITHUB = "https://github.com/zackboll/sleet.git"
 GITLAB = "https://gitlab.com/zackboll/sleet.git"
+CANONICAL = "https://gitlab.com/open-arsenal/ams-gra/hello-world-sk/infra/sleet.git"
 COMPANION = "https://github.com/zackboll/sleet-ci"
-INITIAL = {
-    "commit": "53393423af7078000b07176a24bf4b838fbe8e48",
-    "tree": "20fc993bd5860c53c5cc1edd2063c6a3ac2bdd60",
-    "lock_sha256": "be57e8d7934fced9cc04ebc9c34c0bdd525e18b597d44d9b012ce8d789e08437",
-}
-MAINTENANCE = {
-    "commit": "bb69f424c466a1f4fb2280e1bd8d6970d7ff2436",
-    "tree": "937cfb3615fa6b8ecc25903c2cf32ccf43f3d684",
-    "lock_sha256": INITIAL["lock_sha256"],
-}
-MAINTENANCE_RECIPE = {
-    "parent": INITIAL["commit"],
-    "containerfile_sha256": "aead8134f3694af098ca6ce3c8f705cdd1fe754444bb344c95a8e3cb111c7e78",
-}
+INITIAL = PROFILES[HISTORICAL].parent.record()
+MAINTENANCE = PROFILES[HISTORICAL].source.record()
+MAINTENANCE_RECIPE = PROFILES[HISTORICAL].recipe()
 SCHEMA_REPO = "https://gitlab.com/open-arsenal/uci/standard.git"
 SCHEMA_REF = "73a286fc4b881d9f328dbd64148525606a92c33a"
 SCHEMA_VERSION = "002.5.0"
@@ -36,13 +28,9 @@ SCHEMA_FILES = {
     "UCI_MessageDefinitions_v2_5_0.xsd": "ac9430499e1107371345e04430895c8c9f18578c1a6b022958ca43ae8aa7bf27",
     "UCI_SecurityMarkings_v2_5_0.xsd": "4a8056f1503234d423a0c2495844ab65387febced62bea58b87d4f343e9e7a0b",
 }
-HARNESS_REPO = "registry.gitlab.com/open-arsenal/ams-gra/hello-world-sk/test/la-cal-harness"
-HARNESS_TAG = "v2026.10.02"
-HARNESS_INDEX = "sha256:f5e68781867bf8595441350e4a617010a30d3cdf5ad421ba1a0d3f30dec4b53c"
-HARNESS_PLATFORMS = {
-    "amd64": "sha256:28e55c1b7ed034b216888b15c0e5b74498378c0fb5715162149a73ba9998b117",
-    "arm64": "sha256:aa4dc9c716688bc2104d6772de9ca6c8add9341ea7925335ea3c9d1611e47e00",
-}
+SCHEMA_TREE = "c24a2fcd6009e0cceb783b92b9552bc5b0463f51"
+_FROZEN_HARNESS = PROFILES[HISTORICAL].harness()
+HARNESS_TAG, HARNESS_INDEX, HARNESS_PLATFORMS = (_FROZEN_HARNESS[k] for k in ("tag", "index", "platforms"))
 
 
 def require(ok, message):
@@ -103,10 +91,46 @@ def clean_checkout(path, expected):
 
 
 def publication_source(ctl):
-    require(ctl["source"] == MAINTENANCE and ctl["requested_ref"] == MAINTENANCE["commit"]
+    require(ctl.get("profile", HISTORICAL) == HISTORICAL and "scope" not in ctl
+            and ctl["source"] == MAINTENANCE and ctl["requested_ref"] == MAINTENANCE["commit"]
             and ctl["remote_sources"] == {GITHUB: MAINTENANCE, GITLAB: MAINTENANCE}
             and ctl["runtime_recipe"] == MAINTENANCE_RECIPE,
             "only the reviewed maintenance source may transfer images")
+
+
+def local_controller():
+    profile = PROFILES[CURRENT]
+    return {"profile": profile.id, "scope": "local", "requested_ref": profile.source.commit,
+            "source": profile.source.record(), "runtime_recipe": profile.recipe(), "harness": profile.harness(),
+            "baseline": {"repository": CANONICAL, **profile.parent.record()},
+            "schema": {"repository": SCHEMA_REPO, "commit": SCHEMA_REF, "tree": SCHEMA_TREE,
+                       "version": SCHEMA_VERSION, "files": SCHEMA_FILES.copy()}}
+
+
+def qualification_profile(ctl):
+    profile = profile_for_controller(ctl)
+    if profile.id == CURRENT:
+        require(ctl == local_controller(), "local controller differs from reviewed profile identities")
+    else:
+        publication_source(ctl)
+        # Frozen and pre-profile controller bytes are not rewritten.
+        require(all(ctl["harness"].get(k) == profile.harness()[k] for k in ("index", "platforms"))
+                and all(ctl["harness"].get(k, v) == v for k, v in profile.harness().items()), "wrong harness identity")
+    return profile
+
+
+def check_qualification_checkout(path, ctl):
+    profile = qualification_profile(ctl)
+    clean_checkout(path, profile.source.record())
+    if profile.id == CURRENT:
+        require(not git(path, "status", "--porcelain=v1", "--untracked-files=normal"), "unexpected local source files")
+        require(git(path, "rev-list", "--parents", "-n1", "HEAD").decode().split() ==
+                [profile.source.commit, profile.parent.commit] and identity(path, "HEAD^") == profile.parent.record(),
+                "wrong maintenance baseline")
+        for name, expected in (("Containerfile", profile.recipe_sha256),
+                               ("scripts/update-runtime-rpms.sh", profile.rpm_script_sha256)):
+            require(digest((path / name).read_bytes()) == expected, f"wrong reviewed recipe: {name}")
+    return profile
 
 
 def campaign_context():
@@ -119,24 +143,26 @@ def campaign_context():
     }
 
 
-def verify_harness_index():
+def verify_harness_index(profile=PROFILES[HISTORICAL]):
+    harness = profile.harness()
     registry_path = HARNESS_REPO.split("/", 1)[1]
     query = urlencode({"service": "container_registry", "scope": f"repository:{registry_path}:pull"})
     with urlopen(f"https://gitlab.com/jwt/auth?{query}", timeout=45) as response:
         token = json.load(response)["token"]
-    request = Request(f"https://registry.gitlab.com/v2/{registry_path}/manifests/{HARNESS_TAG}", headers={
+    request = Request(f"https://registry.gitlab.com/v2/{registry_path}/manifests/{profile.harness_tag}", headers={
         "Authorization": f"Bearer {token}", "Accept": "application/vnd.oci.image.index.v1+json",
     })
     with urlopen(request, timeout=45) as response:
         data = response.read()
-    require("sha256:" + digest(data) == HARNESS_INDEX, "harness tag does not resolve to reviewed index")
-    platforms = {m["platform"]["architecture"]: m["digest"] for m in json.loads(data)["manifests"]
-                 if m["platform"]["os"] == "linux"}
-    require(platforms == HARNESS_PLATFORMS, "harness platform index differs from reviewed pins")
+    require("sha256:" + digest(data) == harness["index"], "harness tag does not resolve to reviewed index")
+    platforms = [(m["platform"]["architecture"], m["digest"]) for m in json.loads(data)["manifests"]
+                 if m["platform"]["os"] == "linux"]
+    require(sorted(platforms) == sorted(harness["platforms"].items()), "harness platform index differs from reviewed pins")
 
 
 def resolve(commit):
     sha(commit)
+    require(commit in {INITIAL["commit"], MAINTENANCE["commit"]}, "unsupported hosted source revision")
     found = {}
     recipes = {}
     with tempfile.TemporaryDirectory() as tmp:
@@ -181,9 +207,16 @@ def main():
     check = sub.add_parser("check")
     check.add_argument("controller", type=Path)
     check.add_argument("checkout", type=Path)
+    local = sub.add_parser("local-controller")
+    local.add_argument("checkout", type=Path)
+    local.add_argument("output", type=Path)
     args = parser.parse_args()
     if args.cmd == "check":
-        clean_checkout(args.checkout, read_json(args.controller)["source"])
+        check_qualification_checkout(args.checkout, read_json(args.controller))
+    elif args.cmd == "local-controller":
+        controller = local_controller()
+        check_qualification_checkout(args.checkout, controller)
+        write_json(args.output, controller)
     else:
         commit = sha(os.environ["REQUESTED_SHA"])
         require(commit == MAINTENANCE["commit"], "full qualification requires the reviewed maintenance commit")

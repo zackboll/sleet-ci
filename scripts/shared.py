@@ -219,6 +219,7 @@ def publish(ctl, native, transfer, out):
 
 
 def pull(ctl, arch, native, shared, out):
+    publication_source(ctl)
     report = read_json(shared / "publication.json")
     require(report["campaign"] == ctl, "publication campaign mismatch")
     for kind in KINDS:

@@ -6,14 +6,14 @@ import json
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
-from native_evidence import NATIVE, PULL, HEALTH_TEST, check_selected
+from native_evidence import NATIVE, PULL, FROZEN, check_selected
 from image_content import INDEX_MEDIA, MANIFEST_MEDIA
 from shared import KINDS, child_evidence, expected_package, package, qualify_tag
 from package_setup import check_preflight, preflight_run_id
 from security_evidence import scan_gate
 from provenance import (GITHUB, GITLAB, HARNESS_INDEX, HARNESS_PLATFORMS, SCHEMA_FILES,
                         SCHEMA_REF, campaign_context, digest, publication_source, read_json, require, sha, write_json)
-from runtime_evidence import rpm_report
+from runtime_evidence import rpm_report, sbom_binding
 
 MACHINES = {"amd64": ("x86_64", "X64"), "arm64": ("aarch64", "ARM64")}
 SECURITY = {"scan_gate", "iac", "compose", "tracked_unchanged"}
@@ -30,6 +30,10 @@ def controller_check(ctl, campaign):
             and ctl["remote_sources"] == {GITHUB: source, GITLAB: source}, "unverified remote source identity")
     require(ctl["requested_ref"] == commit, "resolved SHA differs from requested SHA")
     publication_source(ctl)
+    if "profile" in ctl:
+        from provenance import qualification_profile
+
+        qualification_profile(ctl)
     require(ctl["schema"]["commit"] == SCHEMA_REF and ctl["schema"]["files"] == SCHEMA_FILES, "wrong schema identity")
     require(ctl["harness"]["index"] == HARNESS_INDEX and ctl["harness"]["platforms"] == HARNESS_PLATFORMS,
             "wrong harness index or platform pins")
@@ -45,12 +49,15 @@ def result_check(path, required, raw=()):
     return codes
 
 
-def harness_check(path, arch):
+def harness_check(path, arch, profile=FROZEN):
     image = read_json(path / "harness.image.json")
-    require(image["architecture"] == arch and image["digest"] == HARNESS_PLATFORMS[arch], "wrong harness image")
+    require(image["architecture"] == arch and image["digest"] == profile.harness()["platforms"][arch], "wrong harness image")
     validation = read_json(path / "validation.json")
     inventory = variant_identities(read_json(path / "harness.inventory.json"))
-    require(len(inventory) == 8795 and inventory_hash(inventory) == VARIANT_INVENTORY,
+    cert_hash = CERT_INVENTORY if profile is FROZEN else profile.cert_inventory
+    variant_hash = VARIANT_INVENTORY if profile is FROZEN else profile.variant_inventory
+    outcomes = VARIANT_OUTCOMES if profile is FROZEN else dict(zip(("accept", "reject"), profile.outcomes, strict=True))
+    require(len(inventory) == sum(outcomes.values()) and inventory_hash(inventory) == variant_hash,
             "unexpected exhaustive inventory for the pinned harness and source configuration")
     meta = validation["meta"]
     report_meta(meta, len(inventory))
@@ -61,31 +68,36 @@ def harness_check(path, arch):
             "exhaustive variant skipped or failed")
     expected = dict(Counter(v["expected"] for v in variants))
     actual = dict(Counter(v["actual"] for v in variants))
-    require(expected == actual == VARIANT_OUTCOMES, "unexpected exhaustive acceptance/rejection totals")
+    require(expected == actual == outcomes, "unexpected exhaustive acceptance/rejection totals")
     failures = read_json(path / "validation-failures.json")
     report_meta(failures["meta"], 0)
     require(failures["results"] == [], "exhaustive failure report is not empty")
-    root = ET.parse(path / "junit.xml").getroot()
+    counts = cert_junit(path / "junit.xml", profile.cert_count, cert_hash)
+    return {**counts, "variants": meta["total"], "expected_outcomes": expected, "actual_outcomes": actual,
+            "variant_inventory_sha256": variant_hash,
+            "cert_inventory_sha256": cert_hash, "by_message_type": dict(Counter(v["message_type"] for v in variants)),
+            "harness_digest": image["digest"]}
+
+
+def cert_junit(path, test_count, cert_hash):
+    root = ET.parse(path).getroot()
     suites = list(root.iter("testsuite"))
     counts = {key: sum(int(suite.get(key, 0)) for suite in suites) for key in ("tests", "failures", "errors", "skipped")}
     cases = list(root.iter("testcase"))
     identities = sorted((case.get("classname", ""), case.get("name", "")) for case in cases)
-    require(counts["tests"] == 72 == len(cases) and inventory_hash(identities) == CERT_INVENTORY
+    require(counts["tests"] == test_count == len(cases) and inventory_hash(identities) == cert_hash
             and not any(counts[k] for k in ("failures", "errors", "skipped"))
             and not any(case.find(k) is not None for case in cases for k in ("failure", "error", "skipped")),
             f"incomplete or failing exhaustive JUnit evidence: {counts}")
-    return {**counts, "variants": meta["total"], "expected_outcomes": expected, "actual_outcomes": actual,
-             "variant_inventory_sha256": VARIANT_INVENTORY,
-            "cert_inventory_sha256": CERT_INVENTORY, "by_message_type": dict(Counter(v["message_type"] for v in variants)),
-            "harness_digest": image["digest"]}
+    return counts
 
 
 # Computed from the pinned image's unexecuted collection and MessageVariantFactory,
 # with the exact Sleet harness.yaml and UCI schema. The factory repeats some IDs;
 # compare multisets (not sets), and don't hash nondeterministic generated payloads.
-CERT_INVENTORY = "478ec1e73063d7091d01c91ee23fabacdc8306258059d559a1b3d2daac7894b8"
-VARIANT_INVENTORY = "6b905b698a042193a028916f271a973ba88834f5d02ca9f543292770f382e215"
-VARIANT_OUTCOMES = {"accept": 260, "reject": 8535}
+CERT_INVENTORY = FROZEN.cert_inventory
+VARIANT_INVENTORY = FROZEN.variant_inventory
+VARIANT_OUTCOMES = dict(zip(("accept", "reject"), FROZEN.outcomes, strict=True))
 
 
 def inventory_hash(rows):
@@ -102,7 +114,7 @@ def report_meta(meta, count):
     require(meta["total"] == count == meta["passed"] and meta["failed"] == 0, "validation variants failed or incomplete")
 
 
-def image_descriptor(path, kind, arch):
+def image_descriptor(path, kind, arch, profile=FROZEN):
     evidence = read_json(path / f"{kind}.image.json")
     manifest = path / f"{kind}.manifest.json"
     m = read_json(manifest)
@@ -123,12 +135,8 @@ def image_descriptor(path, kind, arch):
         "blobs": [{key: entry[key] for key in ("digest", "size")} for entry in [m["config"], *m["layers"]]],
     }, "missing or mismatched child content verification")
     sha(inspection["release_sha256"], 64)
-    cdx = path / f"{kind}.cdx.json"
-    bom = read_json(cdx)
     association = read_json(path / f"{kind}.sbom.json")
-    require(bom["bomFormat"] == "CycloneDX" and bom["specVersion"] == "1.6" and bom["components"]
-            and association == {"architecture": arch, "image_digest": content_digest,
-                                "sha256": digest(cdx.read_bytes()), "components": len(bom["components"])}, "wrong SBOM binding")
+    require(association == sbom_binding(path, kind, arch, content_digest, profile), "wrong SBOM binding")
     return {"mediaType": MANIFEST_MEDIA, "digest": content_digest, "size": manifest.stat().st_size, "platform": plat}
 
 
@@ -168,7 +176,7 @@ def pull_check(path, native, arch, ctx, indexes):
         inspect = read_json(path / f"{kind}.inspect.json")
         require(inspect == read_json(native / f"{kind}.inspect.json"), f"{kind}: pulled image inspection differs")
         if kind == "runtime":
-            require(inspect["config"]["Healthcheck"]["Test"] == HEALTH_TEST, "incorrect pulled runtime health metadata")
+            require(inspect["config"]["Healthcheck"]["Test"] == list(FROZEN.health_test), "incorrect pulled runtime health metadata")
             require((native / "runtime-server.toml").read_bytes() == (path / "runtime-server.toml").read_bytes(),
                     "pulled runtime configuration mismatch")
             require(read_json(path / "runtime-filesystem.json") == read_json(native / "runtime-filesystem.json"),

@@ -37,10 +37,12 @@ image_id() {
 }
 
 builder_rust() {
-    local banner
+    local banner pins rust
+    pins=$("${py[@]}" builder-tools) || return
+    read -r rust _ <<< "$pins"
     banner=$(podman run --rm --pull=never --network none --entrypoint /usr/local/cargo/bin/rustc "$builder" -Vv) || return
     printf '%s\n' "$banner"
-    grep -Fxq 'release: 1.95.0' <<< "$banner" && grep -Fxq "host: $(uname -m)-unknown-linux-gnu" <<< "$banner"
+    grep -Fxq "release: $rust" <<< "$banner" && grep -Fxq "host: $(uname -m)-unknown-linux-gnu" <<< "$banner"
 }
 
 broker_ready() {

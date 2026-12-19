@@ -2,6 +2,9 @@
 
 This public companion qualifies immutable Git commits from [the Sleet GitHub mirror](https://github.com/zackboll/sleet). The [GitLab fork](https://gitlab.com/zackboll/sleet) remains authoritative (project `88732916`, push mirror `4195212`, keep divergent refs enabled). Changes to this repository neither change Sleet refs nor approve, adopt, or merge Sleet revisions. Open-Arsenal has not accepted this evidence as a replacement for its GitLab checks.
 
+See [versioned qualification profiles](docs/versioned-profiles.md) for the
+frozen campaign, the local Sleet v2026.11.01 requirements, and authorization boundaries.
+
 ## Integrated baseline
 
 [Companion PR #1](https://github.com/zackboll/sleet-ci/pull/1) is merged into `main`. [Sleet MR !3](https://gitlab.com/zackboll/sleet/-/merge_requests/3) is merged into the authoritative GitLab fork's `bugfixes` and the merge commit is present on the GitHub mirror. The [frozen campaign](https://github.com/zackboll/sleet-ci/actions/runs/50233213877/attempts/1) ran before those merges:
