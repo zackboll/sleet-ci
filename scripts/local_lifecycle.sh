@@ -1,25 +1,38 @@
 #!/usr/bin/env bash
 # Run only the current profile's native lifecycle/CERT gates. No image pulls or publication.
 set -Eeuo pipefail
-[[ $# == 4 ]] || { echo 'usage: local_lifecycle.sh ARCH DETACHED_SOURCE RUNTIME_CONFIG_ID NEW_EVIDENCE_DIR' >&2; exit 2; }
-arch=$1 source_dir=$(realpath -- "$2") runtime=$3 ev=$(realpath -m -- "$4")
+[[ $# == 5 ]] || { echo 'usage: local_lifecycle.sh ARCH DETACHED_SOURCE NATIVE_EVIDENCE_DIR RUNTIME_CONFIG_ID NEW_EVIDENCE_DIR' >&2; exit 2; }
+arch=$1 runtime=$4
+source_dir=$(realpath -e -- "$2")
+native=$(realpath -e -- "$3")
+ev=$(realpath -m -- "$5")
 ci=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-[[ $runtime =~ ^(sha256:)?[0-9a-f]{64}$ && $(id -u) != 0 ]]
+[[ -d $native && $runtime =~ ^(sha256:)?[0-9a-f]{64}$ && $(id -u) != 0 ]]
+runtime=${runtime#sha256:}
 case "$arch:$(uname -m):$(podman info --format '{{.Host.Arch}}:{{.Host.Security.Rootless}}')" in
     amd64:x86_64:amd64:true|arm64:aarch64:arm64:true) ;;
     *) echo 'Native rootless runner mismatch' >&2; exit 1 ;;
 esac
-[[ $ev != "$source_dir" && $ev != "$source_dir/"* ]]
+[[ $ev != "$source_dir" && $ev != "$source_dir/"* && $ev != "$native" && $ev != "$native/"* ]]
 umask 077
 mkdir -- "$ev"
 mkdir "$ev/logs" "$ev/results"
+
+record() {
+    local name=$1 rc=0
+    shift
+    "$@" > "$ev/logs/$name.log" 2>&1 || rc=$?
+    printf '%s\n' "$rc" > "$ev/results/$name"
+    printf '%s exit=%s\n' "$name" "$rc"
+    return "$rc"
+}
+
 ctl=$ev/controller.json
 python3 "$ci/scripts/provenance.py" local-controller "$source_dir" "$ctl"
 py=(python3 "$ci/scripts/native_evidence.py" "$ctl" "$ev" "$arch")
 "${py[@]}" source "$source_dir"
-[[ $(podman image inspect --format '{{.Os}}:{{.Architecture}}:{{.Id}}' "$runtime") == "linux:$arch:${runtime#sha256:}" ]]
 podman image inspect "$runtime" > "$ev/runtime.podman-inspect.json"
-"${py[@]}" local-runtime "$ev/runtime.podman-inspect.json"
+record runtime_binding "${py[@]}" local-runtime "$native" "$ev/runtime.podman-inspect.json" "$runtime"
 podman info --format '{{.Host.Arch}} {{.Host.OCIRuntime.Name}} {{.Host.NetworkBackend}} {{.Host.RootlessNetworkCmd}}' > "$ev/container-tools.txt"
 podman version >> "$ev/container-tools.txt"
 harness="registry.gitlab.com/open-arsenal/ams-gra/hello-world-sk/test/la-cal-harness@$("${py[@]}" harness-digest)"
@@ -43,13 +56,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
-record() {
-    local name=$1 rc=0
-    shift
-    "$@" > "$ev/logs/$name.log" 2>&1 || rc=$?
-    printf '%s\n' "$rc" > "$ev/results/$name"
-    printf '%s exit=%s\n' "$name" "$rc"
-    return "$rc"
+container_image() {
+    local actual
+    actual=$(podman inspect --format '{{.Image}}' "$broker") || return
+    printf 'container_image=%s\n' "$actual"
+    [[ ${actual#sha256:} == "$runtime" ]]
 }
 
 ready() {
@@ -105,6 +116,7 @@ podman network inspect "$net" > "$ev/network.json"
 phase=default
 record default_start podman run -d --pull=never --name "$broker" --network "$net" "$runtime"
 broker_created=1
+record default_image container_image
 record default_ready ready
 record default_shutdown shutdown
 record default_remove remove_broker
@@ -124,6 +136,7 @@ record harness_start podman run -d --pull=never --name "$broker" --network "$net
     -v "$source_dir/config/harness-services.d:/opt/sleet/config/harness-services.d:ro" \
     "$runtime" /opt/sleet/config/harness-server.toml
 broker_created=1
+record harness_runtime_image container_image
 record harness_ready ready
 bad=0
 record preflight harness_run "$net" python -m la_cal_harness.preflight --config /harness/config/sleet.yaml --url ws://sleet:9000 || bad=1
@@ -133,7 +146,14 @@ record exhaustive harness_run "$net" pytest /harness/tests/cert/ -c /harness/pyp
     --validation-tier exhaustive --junitxml=/evidence/junit.xml --validation-report=/evidence/validation.json \
     --validation-failures=/evidence/validation-failures.json || bad=1
 podman unshare chown -R 0:0 "$work/harness-output"
-cp -a "$work/harness-output/." "$ev/"
+for report in junit-smoke.xml junit.xml validation.json validation-failures.json; do
+    source_report=$work/harness-output/$report
+    if [[ -f $source_report && ! -L $source_report ]]; then
+        cp -- "$source_report" "$ev/$report"
+    else
+        bad=1
+    fi
+done
 record harness_shutdown shutdown || bad=1
 record harness_remove remove_broker || bad=1
 remove_network() {

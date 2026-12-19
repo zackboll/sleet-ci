@@ -58,16 +58,26 @@ or accept an update on the strength of a scanner's package list alone.
   disposable companion checkout. It also requires `RUNNER_TEMP`, a rootless
   store under it explicitly named by `SLEET_LOCAL_ISOLATED_STORE`, `QUAL_ARCH`
   (`amd64`/`arm64`), `RUNNER_OS=Linux`, and `RUNNER_ARCH=X64`/`ARM64`.
+  Start with no `evidence/` directory so records cannot be reused across builds.
   Preload the pinned registry and native base references (`base-refs` in
   `native_evidence.py`); the update stage also needs its source-pinned index
   reference selecting the same verified child. The native runner uses only a
   disposable loopback registry for transport/SBOM/scanner checks; do not run
   shared publication or private-package preflight for local qualification.
 - In a dedicated rootless environment, run `bash scripts/local_lifecycle.sh
-  ARCH DETACHED_SOURCE RUNTIME_CONFIG_ID NEW_EVIDENCE_DIR` with the verified
-  runtime config ID and the pinned harness child already cached. This stage
-  adds neither image pulls nor external registry access. It requires a named
-  bridge with DNS (no published ports), real broker preflight, smoke and
+  ARCH DETACHED_SOURCE NATIVE_EVIDENCE_DIR RUNTIME_CONFIG_ID NEW_EVIDENCE_DIR`.
+  Use the intact native build `evidence/` directory, including
+  `runtime.lifecycle-input.json`. Cache the runtime config ID from the verified
+  native child manifest and the pinned harness child. Before testing, the runner
+  checks the native context against the exact local controller and platform,
+  rechecks the runtime manifest, config, layer verification and SBOM bindings,
+  and matches the cached image to the verified config and layer IDs. It writes
+  `runtime.association.json` and checks both launched brokers' image IDs. Keep
+  the association with the native evidence; older evidence without the native
+  input record cannot satisfy this gate. It records lifecycle evidence only,
+  not a full qualification result or an exception to failed native gates.
+  This stage adds neither image pulls nor external registry access. It requires
+  a named bridge with DNS (no published ports), real broker preflight, smoke and
   exhaustive reports, startup/health and SIGTERM for both default and harness
   startup, `podman stop` exit 0, application exit 0, and explicit container
   and bridge removal. A fallback cleanup never converts a failed gate to pass.
@@ -95,33 +105,29 @@ the working tree; replay with a read-only evidence bind and a separate network
 namespace, comparing both raw verifier outputs. See the existing archival
 guide for full commands and retention details.
 
-### ARM64 readiness at the R1 inspection
+### Native ARM64 runner requirements
 
-`oracle-ashburn` reports native `aarch64` Debian 13.8, kernel
-`6.12.121+deb13-arm64`, two vCPUs, about 11 GiB RAM, no swap, 37 GiB free on
-the home filesystem and a separate 5.9 GiB `/tmp` tmpfs. An unprivileged
-user/network namespace can be created; subordinate IDs, cgroup v2, `/dev/fuse`
-and `/dev/net/tun` are present. Docker 26.1.5 and `runc` are installed, but the
-account cannot access the system socket, and there is no functioning rootless
-daemon or Podman. DNS resolves the public registries and AlmaLinux repository;
-this does not demonstrate image acquisition or rootless bridge connectivity.
+GitHub-hosted native ARM64 Linux runners are preferred for a future, separately
+authorized non-publishing qualification job. Verify native `aarch64` execution
+end-to-end; neither emulation nor static package evidence satisfies the gate.
 
-Owner prerequisites: approve a rootless Podman/Buildah setup (including
-`newuidmap`/`newgidmap`, an OCI runtime, Netavark/Aardvark DNS, and
-`slirp4netns` or another separately verified backend), Git, Make, Bash,
-Python 3.11+, curl, GnuPG and RPM tools as needed for independent checks.
-Provide the pinned scanners/CycloneDX validator, an accurate clock, usable
-user cgroup delegation and overlay storage (`fuse-overlayfs` if required).
-Place scratch and the container store on disk, not `/tmp` tmpfs. Allow outbound
-HTTPS to Quay, GitLab, AlmaLinux BaseOS, Rust and Cargo artifact/dependency
-hosts, GitHub tool releases and advisory/scan DB sources. Only local bridge DNS
-and loopback transport ports are needed; no public inbound ports or image
-publication credentials. Plan at least 40 GiB free (more for paired baseline,
-candidate and both SBOMs), 4 vCPUs and 16 GiB RAM for a comfortable run, and
-reserve 2–3 hours on that capacity or 3–5 hours preliminarily on this VM with
-reduced build parallelism and additional disk. These are budgeting estimates,
-not measured ARM64 runtimes. No software was installed, and ARM64 remains
-`NOT_EXECUTED` until owners authorize provisioning or provide a ready runner.
+- Use working rootless Podman/Buildah, subordinate UID/GID ranges and helpers,
+  a compatible OCI runtime, user cgroup delegation, and overlay storage
+  (`fuse-overlayfs` if required).
+- Allow adequate CPU, memory, and disk-backed scratch and container storage.
+  Budget about 4 vCPUs, 16 GiB RAM, and at least 40 GiB free as a starting point;
+  allow more space when retaining baseline and candidate images and SBOMs.
+  These are planning estimates, not measured native run requirements.
+- Verify rootless bridge DNS and teardown with Netavark/Aardvark DNS and a
+  working networking backend. Allow outbound HTTPS to the public image and
+  schema sources, signed AlmaLinux BaseOS repositories, Rust/Cargo dependency
+  hosts, tool releases, and advisory/scan databases. Use loopback-only image
+  transport; no public inbound ports or publication credentials are needed.
+- Provide Git, Make, Bash, Python 3.11+, curl, GnuPG and RPM tools, the pinned
+  scanners and CycloneDX validator, and an accurate clock.
+
+Native ARM64 remains `NOT_EXECUTED`; this profile is still local-only. Runner
+choice does not authorize hosted execution or publication.
 
 Future hosted qualification is a separate change and authorization:
 

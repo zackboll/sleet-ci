@@ -8,8 +8,6 @@ ci=$PWD
 source_dir=$ci/source
 ev=$ci/evidence
 ctl=$ci/controller/controller.json
-tmp=$(mktemp -d "$RUNNER_TEMP/sleet.XXXXXXXX")
-mkdir -p "$ev/results" "$ev/logs"
 registry_image=docker.io/library/registry@sha256:6c5666b861f3505b116bb9aa9b25175e71210414bd010d92035ff64018f9457e
 registry=127.0.0.1:5500
 builder=localhost/sleet-ci/builder:qualified
@@ -110,8 +108,6 @@ tools() {
     [[ $flags == "$machine" ]]
 }
 
-trap cleanup EXIT
-disk initial
 python3 "$ci/scripts/provenance.py" check "$ctl" "$source_dir"
 scope=$(python3 - "$ctl" <<'PY'
 import sys
@@ -122,6 +118,14 @@ qualification_profile(ctl)
 print(ctl.get("scope", "hosted"))
 PY
 )
+if [[ $scope == local ]]; then
+    # Never mix archived records or a seal from a previous local campaign.
+    mkdir -- "$ev"
+fi
+mkdir -p "$ev/results" "$ev/logs"
+tmp=$(mktemp -d "$RUNNER_TEMP/sleet.XXXXXXXX")
+trap cleanup EXIT
+disk initial
 if [[ $scope == local ]]; then
     # Names/port below are fixed. Do not use the development user's ordinary store.
     : "${SLEET_LOCAL_ISOLATED_STORE:?local native build requires a disposable Podman store}"
@@ -192,4 +196,8 @@ for kind in builder runtime; do
     disk "after-$kind-catalog"
 done
 record final_source python3 "$ci/scripts/provenance.py" check "$ctl" "$source_dir"
+if [[ $scope == local ]]; then
+    # Keep diagnostic evidence even when the full native result is a failure.
+    record lifecycle_input "${py[@]}" seal-lifecycle-input || :
+fi
 "${py[@]}" finish

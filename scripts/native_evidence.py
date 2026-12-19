@@ -27,6 +27,9 @@ NATIVE = VALIDATION | frozenset("native source_contract builder_build validate t
                                "builder_sbom runtime_sbom container_scan runtime_rpms final_source".split())
 PULL = frozenset("pull_builder pull_runtime builder_identity runtime_identity builder_rust health_negative "
                  "harness_image harness_inventory broker_start readiness preflight exhaustive final_source".split())
+LIFECYCLE_INPUT = "runtime.lifecycle-input.json"
+LIFECYCLE_BUILD_RESULTS = frozenset("base_images native source_contract builder_build tracked_unchanged runtime_build "
+                                    "runtime_inspect runtime_transport runtime_manifest runtime_sbom final_source".split())
 
 
 def podman(*args):
@@ -96,6 +99,55 @@ def check_selected(info, manifest, config, arch):
     require(info["Id"].removeprefix("sha256:") == manifest["config"]["digest"].removeprefix("sha256:")
             and info["Architecture"] == arch and info["Os"] == "linux"
             and info["RootFS"]["Layers"] == config["rootfs"]["diff_ids"], "selected child config or filesystem mismatch")
+
+
+def lifecycle_input(native, ctl, arch):
+    from verdict import MACHINES, image_descriptor
+
+    profile = qualification_profile(ctl)
+    require(profile.id == CURRENT, "lifecycle binding requires the current local profile")
+    machine, runner_arch = MACHINES[arch]
+    context = read_json(native / "context.json")
+    require(context == {"campaign": ctl, "architecture": arch, "host_machine": machine,
+                        "runner_os": "Linux", "runner_arch": runner_arch},
+            "native lifecycle input has the wrong campaign or architecture")
+    # This subset covers the runtime evidence inputs, not the full native verdict.
+    for name in sorted(LIFECYCLE_BUILD_RESULTS):
+        require((native / "results" / name).read_text().strip() == "0"
+                and (native / "logs" / f"{name}.log").is_file(), f"missing or failed native lifecycle input gate: {name}")
+    descriptor = image_descriptor(native, "runtime", arch, profile)
+    inspection = read_json(native / "runtime.inspect.json")
+    image = read_json(native / "runtime.image.json")
+    local_id = "sha256:" + sha(inspection["Id"].removeprefix("sha256:"), 64)
+    require(image["local_id"] == local_id and image["mediaType"] == descriptor["mediaType"]
+            and inspection["Os"] == "linux", "native runtime image/inspection mismatch")
+    runtime_config(inspection["config"], profile)
+    # Bind the existing native records as a set, so replacing an otherwise valid
+    # record from another build cannot silently change the archived association.
+    records = ("runtime.inspect.json", "runtime.image.json", "runtime.content.json", "runtime.sbom.json")
+    return {"native_context": context, "runtime": descriptor,
+            "runtime_config_id": read_json(native / "runtime.manifest.json")["config"]["digest"],
+            "native_record_sha256": {name: digest((native / name).read_bytes()) for name in records}}
+
+
+def bind_lifecycle_runtime(native, ctl, arch, info, requested_id):
+    actual = lifecycle_input(native, ctl, arch)
+    require(read_json(native / LIFECYCLE_INPUT) == actual, "native lifecycle input record does not match build evidence")
+    expected_id = actual["runtime_config_id"].removeprefix("sha256:")
+    require(sha(requested_id.removeprefix("sha256:"), 64) == expected_id,
+            "requested runtime is not the verified native runtime config")
+    manifest_bytes = (native / "runtime.manifest.json").read_bytes()
+    config_bytes = (native / "runtime.config.json").read_bytes()
+    require("sha256:" + digest(manifest_bytes) == actual["runtime"]["digest"]
+            and digest(config_bytes) == expected_id, "verified native manifest or config changed during binding")
+    manifest, config = json.loads(manifest_bytes), json.loads(config_bytes)
+    # The local Podman manifest digest can differ. The exact registry config
+    # hash and its uncompressed layer IDs identify the image exercised locally.
+    check_selected(info, manifest, config, arch)
+    profile = PROFILES[CURRENT]
+    runtime_config(config["config"], profile)
+    runtime_config(info["Config"] | {"Healthcheck": healthcheck(info, profile)}, profile)
+    return {"scope": "lifecycle-only", "native_input": actual}
 
 
 def inspect_image(ev, kind, path, arch, ref, profile=FROZEN):
@@ -197,7 +249,7 @@ def main():
         case "finish" | "finish-pull", []:
             expected = NATIVE if args.command == "finish" else PULL
             if profile.id == CURRENT and args.command == "finish":
-                expected = expected | {"base_images"}
+                expected = expected | {"base_images", "lifecycle_input"}
             results = {p.name: int(p.read_text()) for p in (ev / "results").iterdir()}
             write_json(ev / "results.json", results)
             require(expected <= results.keys(), f"missing results: {sorted(expected - results.keys())}")
@@ -232,11 +284,12 @@ def main():
             print(*(base.ref(arch) for base in profile.bases))
         case "base-images", []:
             base_images(ev, profile, arch)
-        case "local-runtime", [path]:
-            require(profile.id == CURRENT, "local runtime check requires the current profile")
+        case "seal-lifecycle-input", []:
+            write_json(ev / LIFECYCLE_INPUT, lifecycle_input(ev, ctl, arch))
+        case "local-runtime", [native, path, requested_id]:
             info, = read_json(path)
-            require(info["Architecture"] == arch and info["Os"] == "linux", "wrong local runtime platform")
-            runtime_config(info["Config"] | {"Healthcheck": healthcheck(info, profile)}, profile)
+            association = bind_lifecycle_runtime(Path(native), ctl, arch, info, requested_id)
+            write_json(ev / "runtime.association.json", association)
         case "harness-digest", []:
             print(ctl["harness"]["platforms"][arch])
         case "harness", [path]:
