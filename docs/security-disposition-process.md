@@ -6,6 +6,9 @@ not change executable policy or authorize the stacked profile to consume
 dispositions. The [FORK-013 record](security-dispositions/fork-013.md) records
 the owner's decision separately from the qualification verdict.
 
+The [FORK-014 executable proposal](security-adjudication-proposal.md) checks
+the separate records offline. It is not linked to any qualification gate.
+
 ## Current enforcement
 
 The source-security job in [`scripts/security.sh`](../scripts/security.sh)
