@@ -1,0 +1,6 @@
+RFC=https://www.rfc-editor.org/rfc/rfc6455.txt section 1.2
+Historical test value matches public RFC opening-handshake example: yes
+Strict Base64 decoding produces exactly 16 bytes: yes
+Current source retains identical fixture on line 1258: yes
+Negative handshake fixture omits Sec-WebSocket-Protocol: yes
+Checks completed: exit 0 (literal and decoded value withheld)

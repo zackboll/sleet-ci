@@ -1,0 +1,74 @@
+{
+  "archive_member_inspection": "not_applicable_no_archive_candidates",
+  "limits": {
+    "max_png_pixels": 1048576,
+    "object_bytes": 4194304,
+    "object_count": 2048,
+    "per_subprocess_seconds": 15,
+    "total_object_bytes": 33554432
+  },
+  "omissions": [
+    "arbitrary embedded, encrypted or encoded data",
+    "steganography and OCR",
+    "content of unreachable or untracked objects",
+    "arbitrary nested magic at all byte offsets",
+    "scanning source text again"
+  ],
+  "outcome": "inspection_complete_no_new_indicators_in_tested_scope",
+  "png": {
+    "all_chunk_crcs_valid": true,
+    "ancillary_chunks": 0,
+    "archive_indicators_at_stream_boundaries_or_zip_eocd": {
+      "decoded_rgb": [],
+      "inflated_scanlines": []
+    },
+    "chunks": [
+      {
+        "data_bytes": 13,
+        "type": "IHDR"
+      },
+      {
+        "data_bytes": 65536,
+        "type": "IDAT"
+      },
+      {
+        "data_bytes": 9357,
+        "type": "IDAT"
+      },
+      {
+        "data_bytes": 0,
+        "type": "IEND"
+      }
+    ],
+    "compressed_bytes_after_zlib_stream": 0,
+    "decoded_rgb_bytes": 196608,
+    "decoder_info_keys": 0,
+    "dimensions_pixels": [
+      256,
+      256
+    ],
+    "exif_entries": 0,
+    "filtered_scanline_bytes": 196864,
+    "frames": 1,
+    "git_oid": "1e0adcd950e8f01f744cc67101b75e4ddbf81cdb",
+    "idat_zlib_streams": 1,
+    "interlaced": false,
+    "mode": "RGB8",
+    "pillow_verify_and_pixel_agreement": true,
+    "sha256": "c892252021117fddfeaa9a4ef86cf01ad7bd9454c759562243e47f533e6b24e8",
+    "trailing_file_bytes": 0
+  },
+  "schema": 1,
+  "self_checks": {
+    "archive_probe_cases": 4,
+    "invalid_or_metadata_png_rejected": 7,
+    "result": "passed",
+    "valid_png": 1
+  },
+  "tools": {
+    "libmagic_database_sha256": "23e4e113bd1e43940d079f9f8a9a105ce7b99321c917623808701eac99cb81af",
+    "pillow": "11.1.0",
+    "python": "3.13.5",
+    "zlib": "1.3.1"
+  }
+}

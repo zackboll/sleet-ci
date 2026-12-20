@@ -1,0 +1,6 @@
+1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN mode DEFAULT group default qlen 1000\    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00
+git version 2.47.3
+{"added_bytes": 3136681, "binary_patch_records": 3, "commits": 15, "covered_patches": 17, "inventory_sha256": "3dcf22c9f014fd74595762b7463b6caa01df96279d58440ec4d07c496858523d", "method": "gitleaks-git-per-parent-patches-v1"}
+coverage_check_exit=0
+normalized_prior_inventory_cmp=0
+sandbox_exit=0

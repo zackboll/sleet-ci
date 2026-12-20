@@ -1,0 +1,29 @@
+{
+  "sast": {
+    "exit": 1,
+    "version": "1.189.0",
+    "error_count": 0,
+    "scanned_count": 20,
+    "results": [
+      {
+        "check_id": "rules.args",
+        "path": "sleet/src/main.rs",
+        "start": {
+          "line": 440,
+          "col": 43
+        },
+        "end": {
+          "line": 440,
+          "col": 59
+        }
+      }
+    ]
+  },
+  "compose": {
+    "exit": 0,
+    "version": "1.189.0",
+    "error_count": 0,
+    "scanned_count": 5,
+    "findings": 0
+  }
+}

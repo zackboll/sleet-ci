@@ -1,0 +1,153 @@
+{
+  "all_binary_patch_records_only_pinned_png": true,
+  "archive_candidates": [],
+  "binary_patch_records": [
+    {
+      "commit": "6ae9138ec812cd9946339824cfa026292bb83b4d",
+      "new_blob": "1e0adcd950e8f01f744cc67101b75e4ddbf81cdb",
+      "old_blob": null,
+      "parent": "cef40cbe85d745a356e7562417d451d2228fc64c",
+      "path": "docs/sleet-icon.png",
+      "pinned_patch_sha256": "1ca10b246c60d96b1ce4ccda178478779819b6b40419e3158f24b56dd4a1c5f4"
+    },
+    {
+      "commit": "c78b640bb2baeead2cedc6bdb94e2c265c266dbe",
+      "new_blob": "1e0adcd950e8f01f744cc67101b75e4ddbf81cdb",
+      "old_blob": null,
+      "parent": "71fbd39c48932832b9373a0b5d7ce5932e6779d5",
+      "path": "docs/sleet-icon.png",
+      "pinned_patch_sha256": "7c87fc1c7fc91ceaa7ad48d4dd05df843d3d9f44126c83e53d9633c9c94e0b6d"
+    },
+    {
+      "commit": "e4ccd9decb056d93c27fbaa8f466b9bffb199d3f",
+      "new_blob": "1e0adcd950e8f01f744cc67101b75e4ddbf81cdb",
+      "old_blob": null,
+      "parent": "71fbd39c48932832b9373a0b5d7ce5932e6779d5",
+      "path": "docs/sleet-icon.png",
+      "pinned_patch_sha256": "7c87fc1c7fc91ceaa7ad48d4dd05df843d3d9f44126c83e53d9633c9c94e0b6d"
+    }
+  ],
+  "blob_mime_charset_counts": [
+    {
+      "charset": "us-ascii",
+      "count": 14,
+      "mime": "application/json"
+    },
+    {
+      "charset": "binary",
+      "count": 1,
+      "mime": "image/png"
+    },
+    {
+      "charset": "us-ascii",
+      "count": 1,
+      "mime": "text/html"
+    },
+    {
+      "charset": "us-ascii",
+      "count": 102,
+      "mime": "text/plain"
+    },
+    {
+      "charset": "utf-8",
+      "count": 34,
+      "mime": "text/plain"
+    },
+    {
+      "charset": "utf-8",
+      "count": 1,
+      "mime": "text/x-asm"
+    },
+    {
+      "charset": "us-ascii",
+      "count": 4,
+      "mime": "text/x-c"
+    },
+    {
+      "charset": "utf-8",
+      "count": 5,
+      "mime": "text/x-c"
+    },
+    {
+      "charset": "us-ascii",
+      "count": 2,
+      "mime": "text/x-script.python"
+    },
+    {
+      "charset": "utf-8",
+      "count": 4,
+      "mime": "text/x-shellscript"
+    }
+  ],
+  "blob_path_occurrences": 1396,
+  "companion": {
+    "commit": "7a3143fade605e4ed3b62fa3759719b7088edd09",
+    "tree": "2686d6bd947a0d94c0af4868a45e3367f41750fe"
+  },
+  "historical_entries_by_mode": {
+    "040000": 450,
+    "100644": 1360,
+    "100755": 36
+  },
+  "history_pin_crosscheck": {
+    "added_text_bytes": 3136681,
+    "nonempty_patches": 17,
+    "pinned_policy_sha256": "35f9c74ac67c184b0f3229476d8bd642f6840659ce18d4f6c4eddad211c6cfe3",
+    "root_or_parent_edges": 20
+  },
+  "non_text_blobs": [
+    {
+      "appearances": [
+        {
+          "commit": "033732d98017e93bd29fbb0bb57883ae1f589147",
+          "mode": "100755",
+          "path": "docs/sleet-icon.png"
+        },
+        {
+          "commit": "1922565ad89794fa7e92e3593a73ee8b5350b31e",
+          "mode": "100755",
+          "path": "docs/sleet-icon.png"
+        },
+        {
+          "commit": "6ae9138ec812cd9946339824cfa026292bb83b4d",
+          "mode": "100755",
+          "path": "docs/sleet-icon.png"
+        },
+        {
+          "commit": "c78b640bb2baeead2cedc6bdb94e2c265c266dbe",
+          "mode": "100755",
+          "path": "docs/sleet-icon.png"
+        },
+        {
+          "commit": "e4ccd9decb056d93c27fbaa8f466b9bffb199d3f",
+          "mode": "100755",
+          "path": "docs/sleet-icon.png"
+        }
+      ],
+      "archive_indicators": [],
+      "bytes": 74962,
+      "charset": "binary",
+      "git_oid": "1e0adcd950e8f01f744cc67101b75e4ddbf81cdb",
+      "historical_paths": [
+        "docs/sleet-icon.png"
+      ],
+      "mime": "image/png",
+      "sha256": "c892252021117fddfeaa9a4ef86cf01ad7bd9454c759562243e47f533e6b24e8",
+      "strict_utf8_text_like": false
+    }
+  ],
+  "schema": 1,
+  "scope": "Recursive tracked entries of each ancestor (including merges) of exact source, independently compared with rev-list --objects",
+  "source": {
+    "commit": "033732d98017e93bd29fbb0bb57883ae1f589147",
+    "tree": "8c20166de7f57cc349f303b42236a1993fd19554"
+  },
+  "unique_historical_blob_paths": 99,
+  "unique_non_text_blobs": 1,
+  "unique_objects_by_type": {
+    "blob": 168,
+    "commit": 15,
+    "tree": 83
+  },
+  "unique_text_like_blobs": 167
+}
