@@ -15,10 +15,16 @@ decision and attributed review are not executable authorization.
 ## Offline intake
 
 Use a trusted, clean companion checkout containing the proposal and the exact
-scanner companion Git object. Provide the clean detached checkout of the pinned
-stacked source and an independently authenticated, read-only copy of the
-sanitized `security-evidence/` from a single architecture and attempt. For
-example, given local paths and the externally identified attempt:
+scanner companion Git object. Provide a clean detached checkout of the pinned
+stacked source. For genuine native evidence, use the
+[authenticated native archive procedure](evidence-archival.md#nonpublishing-native-attempts).
+It checks both architectures and the hosted terminal record before producing
+separate observations. It does not perform qualification or change a failed run.
+
+The original single-directory interface is also available for an independently
+authenticated, read-only copy of a single architecture's `security-evidence/`.
+That interface does not authenticate the enclosing attempt or the other
+architecture. Given local paths and the externally identified attempt:
 
 ```bash
 python3 scripts/adjudicate.py "$SECURITY_EVIDENCE" "$SOURCE_CHECKOUT" \
@@ -89,10 +95,11 @@ exact integrated companion and keep every mandatory gate intact.
 ## Trust and limits
 
 - This is a validator, not a collector, scanner, or identity service. It
-  assumes authenticated scanner artifacts, references, and a trusted local
-  checkout/runtime. Hashes detect changes to bound bytes; they do not prove
-  who produced them. The checker does not authenticate a ZIP or GitHub run,
-  re-execute scanners, or evaluate native, lifecycle, or publication gates.
+  assumes authenticated manifest pins or scanner artifacts, authenticated
+  references, and a trusted local checkout/runtime. Hashes detect changes to
+  bound bytes; they do not prove who produced them. Archive intake verifies the
+  pinned manifest and ZIPs offline; it does not contact or independently attest
+  to GitHub, re-execute scanners, or evaluate native, lifecycle, or publication gates.
 - Review and receipts must carry scope limits and must not include raw
   secret matches, source snippets or scanner diagnostics. This checker only
   reconciles the supplemental receipt and coverage counts with the bound

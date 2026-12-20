@@ -6,8 +6,11 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import zipfile
+import zlib
 
 from hosted import architecture_context, read_result, regular
+from native_archive import verified_attempt
 from profiles import ARCHES, STACKED
 from provenance import (COMPANION, check_qualification_checkout, digest, git, hosted_controller, qualification_profile,
                         read_json, require, sha)
@@ -206,14 +209,19 @@ def evaluate(observation, records, executable_sha256, trust):
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("evidence", type=Path, help="sanitized hosted security-evidence directory")
+    cli.add_argument("evidence", type=Path, help="sanitized security-evidence directory or collected native archive")
     cli.add_argument("source", type=Path, help="clean detached checkout of the pinned source")
     cli.add_argument("--companion", required=True, help="exact locally available Git commit that ran the scanners")
-    cli.add_argument("--arch", choices=ARCHES, required=True)
+    cli.add_argument("--arch", choices=ARCHES, help="architecture for single-directory intake or record validation")
     cli.add_argument("--run", type=int, required=True)
     cli.add_argument("--attempt", type=int, required=True)
     cli.add_argument("--records", type=Path, help="validate the separate review and approval records, not just observations")
+    cli.add_argument("--manifest-sha256", help="independently authenticated native archive manifest SHA-256; check both architectures")
     args = cli.parse_args()
+    if (args.manifest_sha256 is None or args.records is not None) and args.arch is None:
+        cli.error("--arch is required for single-directory intake or record validation")
+    if args.manifest_sha256 is not None and args.records is None and args.arch is not None:
+        cli.error("native archive observation always checks both architectures; omit --arch")
     try:
         ci = Path(__file__).resolve().parents[1]
         require(not git(ci, "status", "--porcelain=v1", "--untracked-files=normal"), "use a clean reviewed companion checkout")
@@ -227,13 +235,33 @@ def main():
         check_qualification_checkout(args.source, ctl)
         inventory = expected_inventory(args.source, ctl["source"])
         require(same(inventory, pinned_inventory(profile)), "local history differs from reviewed inventory")
-        observation = observe(args.evidence, {"campaign": ctl, **architecture_context(args.arch)},
-                              target_inventory(args.source), inventory)
+        targets = target_inventory(args.source)
+
+        def read_observation(path, arch):
+            return observe(path, {"campaign": ctl, **architecture_context(arch)}, targets, inventory)
+
         executable = policy_digest(ci)
-        result = (evaluate(observation, args.records, executable, trust_registry(ci)) if args.records is not None else
-                  {"status": "OBSERVED_ONLY", "observation": observation, "observation_sha256": record_hash(observation)})
+        if args.manifest_sha256 is None:
+            observations = {args.arch: read_observation(args.evidence, args.arch)}
+            provenance = {}
+        else:
+            with verified_attempt(args.evidence, ctl, args.manifest_sha256) as (folders, provenance):
+                observations = {arch: read_observation(folders[arch], arch) for arch in ARCHES}
+
+        if args.records is not None:
+            result = evaluate(observations[args.arch], args.records, executable, trust_registry(ci))
+        elif args.manifest_sha256 is None:
+            observation = observations[args.arch]
+            result = {"status": "OBSERVED_ONLY", "observation": observation, "observation_sha256": record_hash(observation)}
+        else:
+            result = {"status": "OBSERVED_ONLY", "architectures": {
+                arch: {"observation": observation, "observation_sha256": record_hash(observation)}
+                for arch, observation in observations.items()}}
+        if provenance:
+            result["native_archive"] = provenance
         result["executable_sha256"] = executable
-    except (ValueError, OSError, LookupError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
+    except (ValueError, OSError, LookupError, TypeError, AttributeError, EOFError, RuntimeError, zipfile.BadZipFile,
+            zlib.error, subprocess.SubprocessError) as exc:
         reason = str(exc) if type(exc) is ValueError else "missing, unreadable or malformed evidence or record"
         result = {"status": "BLOCKED", "reason": reason}
     print(json.dumps(result | {"qualification": "NOT_EVALUATED", "effective_policy": False}, indent=2, sort_keys=True))

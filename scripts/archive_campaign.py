@@ -43,6 +43,7 @@ class Request:
     source: str
     preflight_run: int | None = None
     tree: str | None = None
+    companion_tree: str | None = None  # selects nonpublishing native collection
 
     def __post_init__(self):
         require(type(self.run) is int and self.run > 0 and type(self.attempt) is int and self.attempt > 0,
@@ -52,6 +53,12 @@ class Request:
                 "expected full lowercase Git SHA-1 identities")
         require(self.preflight_run is None or type(self.preflight_run) is int and 0 < self.preflight_run < self.run,
                 "expected a standalone run ID earlier than the full run")
+        if self.companion_tree is not None:
+            require(self.tree is not None and self.preflight_run is None and isinstance(self.companion_tree, str) and
+                    re.fullmatch(r"[0-9a-f]{40}", self.companion_tree), "native collection requires both trees and no preflight")
+
+    def record(self):
+        return {key: value for key, value in asdict(self).items() if key != "companion_tree" or value is not None}
 
 
 class ApiError(ValueError):
@@ -306,6 +313,8 @@ class Acquisition:
                               for name, digest in hashes.items()}, "logs": logs}
 
     def collect(self, root):
+        if self.request.companion_tree is not None:
+            return self.collect_native(root)
         full = self.collect_attempt(root, self.request.run, self.request.attempt)
         successful = full["hosted_conclusion"] == "success"
         standalone = None
@@ -328,7 +337,7 @@ class Acquisition:
                       f'--run {self.request.run} --attempt {self.request.attempt} --companion {self.request.companion} '
                       f'--source {self.request.source} --tree {source["tree"]} --preflight-run {self.link}')
         summary = {"schema_version": 1, "kind": "campaign_archive", "status": "archived", "repository": REPO,
-                   "request": asdict(self.request), "full": full, "standalone_preflight": standalone,
+                   "request": self.request.record(), "full": full, "standalone_preflight": standalone,
                    "preflight_link_verified": self.link is not None, "source": source, "offline_replay_command": replay}
         write_json(root / "summary.json", summary)
         record = [f"Sleet qualification evidence: {full['url']}", f"Hosted conclusion: {full['hosted_conclusion']}",
@@ -345,6 +354,72 @@ class Acquisition:
                        "and the local frozen companion Git repository, respectively. Replay separately:", replay, ""]
         with (root / "CAMPAIGN.txt").open("x", encoding="utf-8", newline="\n") as out:
             out.write("\n".join(record))
+        return summary
+
+    def collect_native(self, root):
+        import hosted
+        import native_archive as native
+        from verify_archive import MAX_EXPANDED
+
+        ctl = native.controller(self.request, f"https://github.com/{REPO}")
+        run, attempt = self.request.run, self.request.attempt
+        base = f"{API}/runs/{run}"
+        endpoint = f"{base}/attempts/{attempt}"
+        self.stage = "native attempt metadata"
+        self.get(endpoint, root / "attempt.json")
+        conclusion = native.attempt(root, ctl)
+        jobs = inventory(root, endpoint + "/jobs", "jobs", self.get)
+        by_name = {}
+        for row in jobs:
+            name = row["name"]
+            require(name in native.JOBS.values() and name not in by_name, f"unexpected or duplicate native job: {name}")
+            native.check_job(row, name, ctl)
+            by_name[name] = row
+        write_json(root / "jobs.json", {"total_count": len(jobs), "jobs": jobs})
+
+        self.stage = "native attempt artifacts"
+        allowed = {hosted.artifact_name(ctl, role): role for role in native.JOBS}
+        suffix = f"-{run}-{attempt}-{self.request.companion}"
+        selected = {}
+        for row in inventory(root, base + "/artifacts", "artifacts", self.get):
+            name = row["name"]
+            require(isinstance(name, str), "invalid native artifact name")
+            if not name.endswith(suffix):
+                continue
+            require(name in allowed and name not in selected, f"unexpected or duplicate native artifact: {name}")
+            native.check_artifact(row, name, ctl)
+            require(type(row.get("expired")) is bool, f"invalid artifact expiration flag: {name}")
+            selected[name] = row
+        write_json(root / "artifacts.json", {"total_count": len(selected), "artifacts": list(selected.values())})
+        (root / "archives").mkdir()
+        artifacts, remaining = {}, MAX_EXPANDED
+        for name, role in sorted(allowed.items()):
+            job = by_name.get(native.JOBS[role], {})
+            uploaded = [step["conclusion"] for step in job.get("steps") or [] if step["name"] == native.UPLOAD[role]]
+            if name not in selected:
+                if conclusion == "success" or job.get("conclusion") == "success" or "success" in uploaded:
+                    self.issues.append(f"missing native artifact: {name}")
+                continue
+            row = selected[name]
+            try:
+                require(uploaded == ["success"], "missing or unsuccessful native upload step")
+                sha256 = row["digest"]
+                require(all(sha256 != "sha256:" + value["sha256"] for value in artifacts.values()),
+                        "duplicate native artifact digest")
+                path = self.retrieve_zip(root, name, row, self.previous)
+                with native.unpack(path, name, remaining, zip_sha256=sha256.removeprefix("sha256:")) as (folder, remaining):
+                    record = native.inspect(folder, role, ctl, conclusion, job["conclusion"])
+                artifacts[role] = {"name": name, "id": row["id"], "sha256": sha256.removeprefix("sha256:"),
+                                   "job_id": job["id"], "job_conclusion": job["conclusion"],
+                                   "record": record}
+            except ERRORS as error:
+                self.issues.append(f"{name}: {error}")
+        require(not self.issues, "one or more native artifacts could not be acquired or validated")
+        # Unlike historical archives, native intake never needs unsanitized Actions logs.
+        summary = {"schema_version": 1, "kind": "native_archive", "status": "archived", "repository": REPO,
+                   "request": self.request.record(), "controller": ctl, "hosted_conclusion": conclusion,
+                   "artifacts": artifacts, "missing_roles": sorted(native.JOBS.keys() - artifacts.keys())}
+        write_json(root / "summary.json", summary)
         return summary
 
 
@@ -373,7 +448,8 @@ def validate(root):
     expected = regular(root / MANIFEST, 16 * MIB).read_bytes()
     require(manifest(root) == expected, "manifest mismatch (changed, missing or unexpected file)")
     summary = read_json(root / "summary.json")
-    matches(summary, {"schema_version": 1, "kind": "campaign_archive", "status": "archived"}, "not a completed archive")
+    matches(summary, {"schema_version": 1, "status": "archived"}, "not a completed archive")
+    require(summary["kind"] in ("campaign_archive", "native_archive"), "not a completed archive")
     return {"status": "valid", "archive": str(root), "manifest_sha256": hashlib.sha256(expected).hexdigest()}
 
 
@@ -413,7 +489,7 @@ def acquire(request, dest, *, previous=None, get=github_get):
     collector = Acquisition(request, get, previous)
     try:
         saved_request = staging / "request.json"
-        write_json(saved_request, asdict(request))
+        write_json(saved_request, request.record())
         with saved_request.open("rb") as stream:
             os.fsync(stream.fileno())
         sync_dir(staging)
@@ -426,8 +502,9 @@ def acquire(request, dest, *, previous=None, get=github_get):
         publish(staging, dest)
         return summary | {"archive": str(dest), "manifest_sha256": result["manifest_sha256"]}
     except (*ERRORS, KeyboardInterrupt) as error:
-        failure = {"schema_version": 1, "kind": "campaign_archive", "status": "incomplete", "stage": collector.stage,
-                   "error": str(error) or type(error).__name__, "issues": collector.issues, "request": asdict(request)}
+        failure = {"schema_version": 1, "kind": "native_archive" if request.companion_tree else "campaign_archive",
+                   "status": "incomplete", "stage": collector.stage, "error": str(error) or type(error).__name__,
+                   "issues": collector.issues, "request": request.record()}
         if staging.is_dir():
             failure["incomplete"] = str(staging)
             try:
@@ -462,6 +539,14 @@ def main(argv=None):
     collect.add_argument("--tree", type=commit_id, help="independently expected Sleet source tree")
     collect.add_argument("--preflight-run", type=positive, help="independently expected standalone run (policy requires attempt 1)")
     collect.add_argument("--output", type=Path, required=True)
+    native = sub.add_parser("collect-native", help="collect the original sanitized artifacts from a nonpublishing native attempt")
+    native.add_argument("--run", type=positive, required=True)
+    native.add_argument("--attempt", type=positive, required=True)
+    native.add_argument("--companion", type=commit_id, required=True)
+    native.add_argument("--companion-tree", type=commit_id, required=True)
+    native.add_argument("--source", type=commit_id, required=True)
+    native.add_argument("--tree", type=commit_id, required=True, help="independently expected Sleet source tree")
+    native.add_argument("--output", type=Path, required=True)
     verify = sub.add_parser("validate", help="validate a completed archive against its manifest, offline")
     verify.add_argument("archive", type=Path)
     retry = sub.add_parser("recover", help="collect afresh using the saved request and recheck reusable ZIPs")
@@ -471,6 +556,9 @@ def main(argv=None):
     try:
         if args.command == "collect":
             result = acquire(Request(args.run, args.attempt, args.companion, args.source, args.preflight_run, args.tree), args.output)
+        elif args.command == "collect-native":
+            result = acquire(Request(args.run, args.attempt, args.companion, args.source,
+                                     tree=args.tree, companion_tree=args.companion_tree), args.output)
         elif args.command == "recover":
             result = recover(args.incomplete, args.output)
         else:

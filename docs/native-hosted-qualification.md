@@ -71,6 +71,11 @@ and branch-push events trigger neither qualification workflow.
 
 ## Evidence and offline review
 
+For failed or successful attempts, use the [authenticated native archive
+procedure](evidence-archival.md#nonpublishing-native-attempts) to preserve the
+sanitized artifacts for independent review. Offline evidence observation is
+not qualification replay.
+
 Retain the **original** AMD64, ARM64 and verdict Actions artifact ZIPs and the
 GitHub-recorded SHA-256 digests before the 14-day retention expires. Archive
 the source/companion identities and Actions attempt metadata separately. Use
