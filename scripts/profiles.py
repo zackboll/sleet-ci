@@ -55,6 +55,7 @@ class Profile:
     bases: tuple[BaseImage, ...] = ()
     rpm_script_sha256: str | None = None
     nonpublishing_hosted: bool = False
+    history_inventory: str | None = None
 
     @property
     def maintained_runtime(self):
@@ -113,6 +114,7 @@ _PROFILES = {
 }
 PROFILES = MappingProxyType({**_PROFILES, STACKED: replace(
     _PROFILES[CURRENT], id=STACKED, nonpublishing_hosted=True,
+    history_inventory="stacked-source-history.json",
     source=Source("033732d98017e93bd29fbb0bb57883ae1f589147", "8c20166de7f57cc349f303b42236a1993fd19554", NEW_LOCK),
     parent=Source("1922565ad89794fa7e92e3593a73ee8b5350b31e", "24a22c24725c2d902c02520974f8ae213d990f57", NEW_LOCK),
 )})

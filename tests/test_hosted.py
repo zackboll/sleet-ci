@@ -19,6 +19,7 @@ import provenance as p
 from profiles import ARCHES, HISTORICAL, PROFILES, STACKED
 from runtime_evidence import FILES, GLIBC, RPM_ARCH, rpm_report, sbom_binding
 import shared
+from source_history import COVERAGE, METHOD, pinned_inventory
 from verdict import MANIFEST_MEDIA, image_descriptor, inventory_hash, variant_identities
 
 
@@ -203,7 +204,7 @@ class HostedEvidenceTests(unittest.TestCase):
         h.write_text(build / "logs/builder_tools.log", "unnecessary-runner-metadata\n")
         h.write_text(ci / "transfer" / "layer.tar", "image bytes must not leave runner")
         h.write_text(ci / ".env", "unused credential")
-        self.statuses(scan, h.SECURITY | h.SECURITY_RAW)
+        self.statuses(scan, h.SECURITY_GATES | h.SECURITY_RAW)
         p.write_json(scan / "context.json", {"campaign": self.ctl, **h.architecture_context(arch)})
         targets = {"sast": ["a.rs"], "compose": ["compose.yaml"]}
         p.write_json(scan / "scan-targets.json", targets)
@@ -211,6 +212,16 @@ class HostedEvidenceTests(unittest.TestCase):
             p.write_json(scan / f"{name}.json", {"paths": {"scanned": targets[key]}, "errors": [], "results": [],
                          "private": "scanner details omitted"})
         p.write_json(scan / "secrets.json", {"findings": []})
+        # Fixture only: the source-history tests exercise actual patch capture
+        # in synthetic repositories. The archive test never needs Sleet objects.
+        inventory = pinned_inventory(profile)
+        observed = [{"commit": commit, "from": edge["parent"] if len(row["patches"]) > 1 else None,
+                     **{k: v for k, v in edge.items() if k != "parent"}}
+                    for commit, row in inventory["commits"].items() for edge in row["patches"] if edge["files"]]
+        p.write_json(scan / COVERAGE, {"method": METHOD, "context": p.read_json(scan / "context.json"), "observed": observed,
+                                      "scanner": {"version": "8.30.0", "exit": 0, "summary": {"commits": [15],
+                                                  "bytes": [3136681], "finding_totals": [0], "diagnostics": 0},
+                                                  "report_sha256": p.digest((scan / "secrets.json").read_bytes())}})
         p.write_json(scan / "iac.json", {"SchemaVersion": 2, "Results": [{"Target": "Containerfile", "Type": "dockerfile",
                      "MisconfSummary": {"Successes": 1, "Failures": 0}}]})
         self.statuses(life, h.LIFECYCLE_GATES)
@@ -259,6 +270,7 @@ class HostedEvidenceTests(unittest.TestCase):
             self.assertEqual(set(result["architectures"]), set(ARCHES))
             self.assertFalse(result["publication"])
             for arch, folder in zip(ARCHES, (amd64, arm64), strict=True):
+                self.assertEqual(result["architectures"][arch]["source_history_coverage"]["covered_patches"], 17)
                 images = result["architectures"][arch]["images"]
                 self.assertNotEqual(images["builder"]["digest"], images["runtime"]["digest"])
                 for kind in h.KINDS:
@@ -281,6 +293,46 @@ class HostedEvidenceTests(unittest.TestCase):
                 archive.writestr("rejection.json", "{}")
             with self.assertRaisesRegex(ValueError, "terminal verdict"):
                 h.verify_zips(zips, self.ctl)
+
+    def test_missing_or_incomplete_coverage_blocks_the_verdict_even_with_green_gates(self):
+        self.exported_fixture("amd64")
+        arch = "arm64"
+        archive, profile = self.exported_fixture(arch)
+        path = archive / "security-evidence" / COVERAGE
+        original = p.read_json(path)
+        envelope = archive / "archive.json"
+        metadata = p.read_json(envelope)
+        for record, error, message in (
+            (None, FileNotFoundError, "history-coverage.json"),
+            (original | {"observed": original["observed"][:-1]}, ValueError, "incomplete scanner patch coverage"),
+            (original | {"context": original["context"] | h.architecture_context("amd64")}, ValueError,
+             "wrong history coverage context"),
+            (original | {"context": original["context"] | {"campaign": self.ctl | {"source": {}}}}, ValueError,
+             "wrong history coverage context"),
+        ):
+            with self.subTest(message=message):
+                if record is None:
+                    path.unlink()
+                else:
+                    p.write_json(path, record)
+                p.write_json(envelope, metadata | {"files": h.inventory(archive)})
+                with patch.object(h, "PROFILE", profile), self.assertRaisesRegex(error, message):
+                    h.verify(self.archives, self.ctl)
+
+    def test_complete_coverage_does_not_override_blocking_findings(self):
+        archive, profile = self.exported_fixture("amd64")
+        security = archive / "security-evidence"
+        coverage_path, secrets_path = (security / name for name in (COVERAGE, "secrets.json"))
+        coverage = p.read_json(coverage_path)
+        p.write_json(secrets_path, {"findings": [{"Commit": self.ctl["source"]["commit"], "File": "fixture",
+                                                  "RuleID": "fixture", "StartLine": 1, "EndLine": 1}]})
+        h.write_text(security / "results/secrets_raw", "1\n")
+        scanner = coverage["scanner"]
+        p.write_json(coverage_path, coverage | {"scanner": scanner | {
+            "exit": 1, "summary": scanner["summary"] | {"finding_totals": [1]},
+            "report_sha256": p.digest(secrets_path.read_bytes()),
+        }})
+        self.assert_archive_rejects(archive, "amd64", profile, "secrets: new, unrelated or duplicate findings")
 
     @staticmethod
     def image_records(path, kind):

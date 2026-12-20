@@ -1,0 +1,60 @@
+{
+  "method": "gitleaks-git-per-parent-patches-v1",
+  "source": {
+    "commit": "033732d98017e93bd29fbb0bb57883ae1f589147",
+    "tree": "8c20166de7f57cc349f303b42236a1993fd19554",
+    "lock_sha256": "08a0646067e01f5f96ba2cb20fe3cf89887e66586f44f8fc27f6c43e6ada4472"
+  },
+  "commits": {
+    "033732d98017e93bd29fbb0bb57883ae1f589147": {"tree": "8c20166de7f57cc349f303b42236a1993fd19554", "patches": [
+      {"parent": "1922565ad89794fa7e92e3593a73ee8b5350b31e", "patch_sha256": "456883d7c3969953649ae00c907865499ce4864faa95b224553525e1ad58896e", "files": 3, "binary_patches": 0, "added_lines": 111, "added_bytes": 7428}
+    ]},
+    "0d87258b1f5065f2cfe4cd9ca9b2002a7a14199e": {"tree": "a59878505eba8aad0b67d70c97c496688f5f0a13", "patches": [
+      {"parent": "94796daf55ebd1134dce0925e6a204a05ad3423b", "patch_sha256": "91ddaba556446db8e15135592a474d0d6e1adb7db5b2d1766c7b46f36b8ace51", "files": 6, "binary_patches": 0, "added_lines": 124, "added_bytes": 7755},
+      {"parent": "71fbd39c48932832b9373a0b5d7ce5932e6779d5", "patch_sha256": "b3cdd0e462669d45effb7f9e5a285a149c58f12037464f692dc21b17aa74e9c3", "files": 2, "binary_patches": 0, "added_lines": 277, "added_bytes": 10562}
+    ]},
+    "1012ba12bb04653bb8be8d5a93ae1b5d4496b935": {"tree": "cf057e41e820d6175339bce57e3cf75041b35409", "patches": [
+      {"parent": "e3c2d798a229766571ed7be1f5b28d2dcdb51868", "patch_sha256": "ecfb1f3b5a389a59cc8109e8c432774bbb15147edc912edbc2301087b6916a52", "files": 18, "binary_patches": 0, "added_lines": 1975, "added_bytes": 78415},
+      {"parent": "56a7903ee670ba7a7b62020b28fa0c056f211b8a", "patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "files": 0, "binary_patches": 0, "added_lines": 0, "added_bytes": 0}
+    ]},
+    "1922565ad89794fa7e92e3593a73ee8b5350b31e": {"tree": "24a22c24725c2d902c02520974f8ae213d990f57", "patches": [
+      {"parent": "6ae9138ec812cd9946339824cfa026292bb83b4d", "patch_sha256": "2d25aff978ff25c00b8ca5b2f02fec59080fdeb769cd8c05499050c3c0270e7d", "files": 1, "binary_patches": 0, "added_lines": 6, "added_bytes": 309}
+    ]},
+    "56a7903ee670ba7a7b62020b28fa0c056f211b8a": {"tree": "cf057e41e820d6175339bce57e3cf75041b35409", "patches": [
+      {"parent": "e3c2d798a229766571ed7be1f5b28d2dcdb51868", "patch_sha256": "ecfb1f3b5a389a59cc8109e8c432774bbb15147edc912edbc2301087b6916a52", "files": 18, "binary_patches": 0, "added_lines": 1975, "added_bytes": 78415}
+    ]},
+    "6ae9138ec812cd9946339824cfa026292bb83b4d": {"tree": "207ee657e9d619bbc2efb48c6b12a0eb22ff20f0", "patches": [
+      {"parent": "e4ccd9decb056d93c27fbaa8f466b9bffb199d3f", "patch_sha256": "0ba862fe7b949f5b64bc70138c578ea63c78fe162cf069368e950071d669a6bc", "files": 5, "binary_patches": 0, "added_lines": 320, "added_bytes": 13007},
+      {"parent": "cef40cbe85d745a356e7562417d451d2228fc64c", "patch_sha256": "1ca10b246c60d96b1ce4ccda178478779819b6b40419e3158f24b56dd4a1c5f4", "files": 39, "binary_patches": 1, "added_lines": 1544, "added_bytes": 61519}
+    ]},
+    "71fbd39c48932832b9373a0b5d7ce5932e6779d5": {"tree": "46bc885103d758b36c5fe2c9e73b0bff4e32f93f", "patches": [
+      {"parent": "1012ba12bb04653bb8be8d5a93ae1b5d4496b935", "patch_sha256": "91ddaba556446db8e15135592a474d0d6e1adb7db5b2d1766c7b46f36b8ace51", "files": 6, "binary_patches": 0, "added_lines": 124, "added_bytes": 7755},
+      {"parent": "f9df75d8465f56ea57775e2530161fdb57231060", "patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "files": 0, "binary_patches": 0, "added_lines": 0, "added_bytes": 0}
+    ]},
+    "94796daf55ebd1134dce0925e6a204a05ad3423b": {"tree": "47da595b9078cac1a9351e8290d1ae7f3976367f", "patches": [
+      {"parent": "1012ba12bb04653bb8be8d5a93ae1b5d4496b935", "patch_sha256": "b3cdd0e462669d45effb7f9e5a285a149c58f12037464f692dc21b17aa74e9c3", "files": 2, "binary_patches": 0, "added_lines": 277, "added_bytes": 10562}
+    ]},
+    "c78b640bb2baeead2cedc6bdb94e2c265c266dbe": {"tree": "83ad802af4365cff3c0231658877e74c011969fc", "patches": [
+      {"parent": "71fbd39c48932832b9373a0b5d7ce5932e6779d5", "patch_sha256": "7c87fc1c7fc91ceaa7ad48d4dd05df843d3d9f44126c83e53d9633c9c94e0b6d", "files": 39, "binary_patches": 1, "added_lines": 1544, "added_bytes": 61519}
+    ]},
+    "cce5f8eece019bf964c9dfedf2b5c156f0eb1978": {"tree": "653a04fa968168f24260e64e013ad2f399a0c238", "patches": [
+      {"parent": "0d87258b1f5065f2cfe4cd9ca9b2002a7a14199e", "patch_sha256": "ea237386624edc76f6bb9d20833110773aee87a8a8f4ce3c711074211da8c8a9", "files": 1, "binary_patches": 0, "added_lines": 8, "added_bytes": 904}
+    ]},
+    "cef40cbe85d745a356e7562417d451d2228fc64c": {"tree": "6b26f9668d7f688f15e1707bf53c5461108e404f", "patches": [
+      {"parent": "cce5f8eece019bf964c9dfedf2b5c156f0eb1978", "patch_sha256": "3ac21b9ac67571a3eaed2b5cebad5a273df18749973116f17db816548723750d", "files": 2, "binary_patches": 0, "added_lines": 35, "added_bytes": 1541}
+    ]},
+    "e38f61d8ce0d75c8508434a52f2ed77c69cf6a3b": {"tree": "7e705f4eb5f658957bd414b4abc8207311f3c1e4", "patches": [
+      {"parent": null, "patch_sha256": "46e52853b9d03867ccc4b00f3bfcd82a14dfa9b54da676df40345066f2b262c9", "files": 91, "binary_patches": 0, "added_lines": 62356, "added_bytes": 2709982}
+    ]},
+    "e3c2d798a229766571ed7be1f5b28d2dcdb51868": {"tree": "83bbd67e86f3a17e6792d25e95d7adcb0400814c", "patches": [
+      {"parent": "e38f61d8ce0d75c8508434a52f2ed77c69cf6a3b", "patch_sha256": "27f40fb35548f4c7ee27310b13c33a58c60ced83b84139f41c39bf5b785f6b33", "files": 5, "binary_patches": 0, "added_lines": 449, "added_bytes": 17734}
+    ]},
+    "e4ccd9decb056d93c27fbaa8f466b9bffb199d3f": {"tree": "83ad802af4365cff3c0231658877e74c011969fc", "patches": [
+      {"parent": "71fbd39c48932832b9373a0b5d7ce5932e6779d5", "patch_sha256": "7c87fc1c7fc91ceaa7ad48d4dd05df843d3d9f44126c83e53d9633c9c94e0b6d", "files": 39, "binary_patches": 1, "added_lines": 1544, "added_bytes": 61519},
+      {"parent": "c78b640bb2baeead2cedc6bdb94e2c265c266dbe", "patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "files": 0, "binary_patches": 0, "added_lines": 0, "added_bytes": 0}
+    ]},
+    "f9df75d8465f56ea57775e2530161fdb57231060": {"tree": "46bc885103d758b36c5fe2c9e73b0bff4e32f93f", "patches": [
+      {"parent": "1012ba12bb04653bb8be8d5a93ae1b5d4496b935", "patch_sha256": "91ddaba556446db8e15135592a474d0d6e1adb7db5b2d1766c7b46f36b8ace51", "files": 6, "binary_patches": 0, "added_lines": 124, "added_bytes": 7755}
+    ]}
+  }
+}

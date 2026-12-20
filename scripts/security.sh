@@ -82,7 +82,12 @@ PY
 record sast_raw sast
 record iac iac
 record compose compose
-record secrets_raw secrets
+if [[ ${1:-} == nonpublishing ]]; then
+    record secrets_raw python3 scripts/source_history.py scan "$ci/source" "$ev" "$tmp/bin/gitleaks"
+    record history_coverage python3 scripts/source_history.py check "$ci/source" "$ev"
+else
+    record secrets_raw secrets
+fi
 record scan_gate python3 scripts/security_evidence.py "$ev" "$ci/source"
 record tracked_unchanged python3 scripts/provenance.py check controller/controller.json source
 exit "$bad"
