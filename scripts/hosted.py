@@ -19,12 +19,14 @@ from provenance import (COMPANION, GITHUB, GITLAB, SCHEMA_DIR, SCHEMA_FILES, SCH
                         hosted_controller, qualification_profile, read_json, require, sha, verify_harness_index, write_json)
 from runtime_evidence import rpm_report, runtime_config
 from security_evidence import scan_gate
+from source_history import COVERAGE, HISTORY_GATE, pinned_inventory, verify_coverage
 from verdict import MACHINES, SECURITY, cert_junit, harness_check, image_descriptor, result_check
 from verify_archive import MAX_EXPANDED, MAX_ZIP, extract_zip
 
 PROFILE = PROFILES[STACKED]
 NATIVE_GATES = NATIVE | {"base_images", "lifecycle_input", "locked_dependencies", "builder_inspect"}
 SECURITY_RAW = {"sast_raw", "secrets_raw"}
+SECURITY_GATES = SECURITY | {HISTORY_GATE}
 LIFECYCLE_GATES = frozenset("runtime_binding harness_image health_negative default_start default_image default_ready "
                             "default_shutdown default_remove schema harness_inventory harness_start "
                             "harness_runtime_image harness_ready preflight smoke exhaustive harness_shutdown "
@@ -41,11 +43,11 @@ NATIVE_FILES = {"context.json", "base-images.json", LIFECYCLE_INPUT, "runtime-rp
                                  ("manifest", "config", "inspect", "content", "image", "cdx", "sbom")}
 LIFECYCLE_FILES = {"controller.json", "runtime.association.json", "harness.image.json", "harness.inventory.json",
                    "validation.json", "validation-failures.json", "junit.xml", "junit-smoke.xml", "cert.json"}
-SECURITY_FILES = {"context.json", "scan-targets.json", "sast.json", "compose.json", "iac.json", "secrets.json"}
+SECURITY_FILES = {"context.json", "scan-targets.json", "sast.json", "compose.json", "iac.json", "secrets.json", COVERAGE}
 NATIVE_LOGS = {"runtime_build", "advisory_db", "native"}
 LIFECYCLE_LOGS = {"schema", "default_image", "harness_runtime_image", "default_shutdown", "harness_shutdown"}
 GROUPS = (("evidence", NATIVE_GATES, NATIVE_FILES, NATIVE_LOGS),
-          ("security-evidence", SECURITY | SECURITY_RAW, SECURITY_FILES, set()),
+          ("security-evidence", SECURITY_GATES | SECURITY_RAW, SECURITY_FILES, set()),
           ("lifecycle", LIFECYCLE_GATES, LIFECYCLE_FILES, LIFECYCLE_LOGS))
 
 
@@ -339,12 +341,14 @@ def qualification_check(path, ctl, arch):
     profile = qualification_profile(ctl)
     require(profile.id == STACKED, "image-role qualification requires the stacked hosted profile")
     native, security, lifecycle = (path / folder for folder in ("evidence", "security-evidence", "lifecycle"))
-    require(read_json(native / "context.json") == read_json(security / "context.json") ==
-            {"campaign": ctl, **architecture_context(arch)} and read_json(lifecycle / "controller.json") == ctl,
+    context = {"campaign": ctl, **architecture_context(arch)}
+    require(read_json(native / "context.json") == read_json(security / "context.json", reject_duplicates=True) ==
+            context and read_json(lifecycle / "controller.json") == ctl,
             "mixed native, security or lifecycle contexts")
     codes = result_check(native, NATIVE_GATES)
     require(read_json(native / "results.json") == codes, "inconsistent native gate result summary")
-    result_check(security, SECURITY, SECURITY_RAW)
+    result_check(security, SECURITY_GATES, SECURITY_RAW)
+    coverage = verify_coverage(security, context, pinned_inventory(profile))
     result_check(lifecycle, LIFECYCLE_GATES)
     bases = read_json(native / "base-images.json")
     update = PROFILE.bases[-1]
@@ -385,7 +389,7 @@ def qualification_check(path, ctl, arch):
     require(read_json(lifecycle / "cert.json") == cert, "wrong ARCH CERT summary")
     for name in ("THIRD_PARTY_LICENSES.html", "Sleet-LICENSE", "UCI-LICENSE"):
         require(regular(native / name).stat().st_size > 0, "missing license evidence")
-    return {"images": images, "cert": cert}
+    return {"images": images, "cert": cert, "source_history_coverage": coverage}
 
 
 def verify(aggregate, ctl):

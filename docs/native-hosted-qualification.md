@@ -105,6 +105,48 @@ replay. Rerun both architectures together, never fill a missing role from
 another attempt. The historical `verify_archive.py` CLI and frozen archives
 remain separate and unchanged.
 
+### Mandatory Git history coverage (stacked profile only)
+
+The former Gitleaks `HEAD` patch stream walked the full ancestry but omitted
+merge patches, including a validator edit introduced by a merge. Each native
+job now scans the explicit source commit with separate diffs against every
+merge parent, root changes included and rename detection disabled. The
+scanner release, rules, thresholds and finding policy are unchanged.
+
+`scripts/source_history.py` independently enumerates commit IDs, trees and
+parent edges with Git and computes each expected patch via `git diff-tree`.
+It compares this inventory to `policy/stacked-source-history.json`, the
+reviewed offline expectation for the exact stacked commit and tree. A Git
+adapter measures the patch bytes actually written to Gitleaks; the evidence
+records commit/parent keys, canonical patch digests, file and addition
+counts, scanner completion and raw exit, and a digest of the sanitized
+report. Empty edges are recorded in the expectation and need no scanner
+patch. The job and terminal/offline verifiers reject missing, duplicate,
+wrong-attempt, incomplete or inconsistent coverage. The scanner's reported
+added-byte total corroborates completion; its commit count is diagnostic,
+not evidence that every patch was scanned. Partial scans and scanner errors
+fail even when the reported exit matches the ordinary finding exit.
+
+No patch text, secret snippets or raw scanner diagnostics enter the evidence
+bundle. A complete result means all reachable **Git text additions** were
+accounted for under pinned Gitleaks semantics. This is not a raw object or
+commit metadata scan, or an assertion that the detector inspects binary
+payloads or archive members. The three binary patch records for this source
+identify repeated references to the same non-archive `docs/sleet-icon.png`
+blob; its bytes are not inspected by Gitleaks. Archive traversal remains
+at its pinned default (disabled). No other non-text payload was identified
+in the preserved candidate inventory. Any policy requirement to inspect the
+PNG payload needs separate evidence. The companion pin is Git-patch-format
+sensitive: different patch output fails closed and must be investigated, not
+learned from the scanner's observation. Offline verification checks the two
+sanitized receipts against that pin, not the unavailable raw patches, and
+does not attest to the authenticity of a GitHub artifact by itself.
+
+Coverage is separate from security acceptance. The two Gitleaks findings
+and the Semgrep CLI finding remain unresolved under the stacked policy;
+complete coverage cannot approve them. The legacy qualification route and
+its archives do not consume the new evidence.
+
 ## Local validation and outstanding review
 
 - Rust `1.98.1` formatting, locked fetch/frozen metadata, strict Clippy
