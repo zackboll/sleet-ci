@@ -115,12 +115,15 @@ def report_meta(meta, count):
 
 
 def image_descriptor(path, kind, arch, profile=FROZEN):
-    evidence = read_json(path / f"{kind}.image.json")
+    def record(file):
+        return read_json(file, reject_duplicates=profile.nonpublishing_hosted)
+
+    evidence = record(path / f"{kind}.image.json")
     manifest = path / f"{kind}.manifest.json"
-    m = read_json(manifest)
+    m = record(manifest)
     cfg = path / f"{kind}.config.json"
-    config = read_json(cfg)
-    inspection = read_json(path / f"{kind}.inspect.json")
+    config = record(cfg)
+    inspection = record(path / f"{kind}.inspect.json")
     plat = {"architecture": arch, "os": "linux"}
     content_digest = "sha256:" + digest(manifest.read_bytes())
     require(m["schemaVersion"] == 2 and m["mediaType"] == MANIFEST_MEDIA and m["layers"]
@@ -130,12 +133,12 @@ def image_descriptor(path, kind, arch, profile=FROZEN):
             and all(config[k] == v for k, v in plat.items()) and config["rootfs"]["diff_ids"] == inspection["RootFS"]["Layers"],
             "image config content mismatch")
     require(inspection["schema_files"] == SCHEMA_FILES and inspection["Architecture"] == arch, "image inspection mismatch")
-    require(read_json(path / f"{kind}.content.json") == {
+    require(record(path / f"{kind}.content.json") == {
         "manifest_digest": content_digest, "pulled_config_id": m["config"]["digest"], "platform": arch,
         "blobs": [{key: entry[key] for key in ("digest", "size")} for entry in [m["config"], *m["layers"]]],
     }, "missing or mismatched child content verification")
     sha(inspection["release_sha256"], 64)
-    association = read_json(path / f"{kind}.sbom.json")
+    association = record(path / f"{kind}.sbom.json")
     require(association == sbom_binding(path, kind, arch, content_digest, profile), "wrong SBOM binding")
     return {"mediaType": MANIFEST_MEDIA, "digest": content_digest, "size": manifest.stat().st_size, "platform": plat}
 

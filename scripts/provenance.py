@@ -11,7 +11,7 @@ import tempfile
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from profiles import CURRENT, HISTORICAL, HARNESS_REPO, PROFILES, profile_for_controller
+from profiles import CURRENT, HISTORICAL, HARNESS_REPO, PROFILES, STACKED, profile_for_controller
 
 GITHUB = "https://github.com/zackboll/sleet.git"
 GITLAB = "https://gitlab.com/zackboll/sleet.git"
@@ -48,8 +48,13 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def read_json(path):
-    return json.loads(Path(path).read_text())
+def read_json(path, *, reject_duplicates=False):
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        require(len(fields) == len(pairs), f"duplicate JSON fields in {Path(path).name}")
+        return fields
+
+    return json.loads(Path(path).read_text(), object_pairs_hook=unique_fields if reject_duplicates else None)
 
 
 def write_json(path, data):
@@ -99,18 +104,36 @@ def publication_source(ctl):
 
 
 def local_controller():
-    profile = PROFILES[CURRENT]
-    return {"profile": profile.id, "scope": "local", "requested_ref": profile.source.commit,
+    return maintenance_controller(PROFILES[CURRENT], "local")
+
+
+def maintenance_controller(profile, scope):
+    return {"profile": profile.id, "scope": scope, "requested_ref": profile.source.commit,
             "source": profile.source.record(), "runtime_recipe": profile.recipe(), "harness": profile.harness(),
             "baseline": {"repository": CANONICAL, **profile.parent.record()},
             "schema": {"repository": SCHEMA_REPO, "commit": SCHEMA_REF, "tree": SCHEMA_TREE,
                        "version": SCHEMA_VERSION, "files": SCHEMA_FILES.copy()}}
 
 
+def hosted_controller(campaign):
+    require(set(campaign) == {"companion_repository", "ci_commit", "ci_tree", "run_id", "attempt"}
+            and campaign["companion_repository"] == COMPANION, "wrong hosted companion context")
+    sha(campaign["ci_commit"])
+    sha(campaign["ci_tree"])
+    require(all(type(campaign[k]) is int and campaign[k] > 0 for k in ("run_id", "attempt")),
+            "invalid hosted attempt")
+    profile = PROFILES[STACKED]
+    return maintenance_controller(profile, "hosted-nonpublishing") | {
+        "campaign": campaign, "remote_sources": {GITHUB: profile.source.record(), GITLAB: profile.source.record()},
+    }
+
+
 def qualification_profile(ctl):
     profile = profile_for_controller(ctl)
     if profile.id == CURRENT:
         require(ctl == local_controller(), "local controller differs from reviewed profile identities")
+    elif profile.id == STACKED:
+        require(ctl == hosted_controller(ctl["campaign"]), "wrong non-publishing hosted controller")
     else:
         publication_source(ctl)
         # Frozen and pre-profile controller bytes are not rewritten.
@@ -122,7 +145,7 @@ def qualification_profile(ctl):
 def check_qualification_checkout(path, ctl):
     profile = qualification_profile(ctl)
     clean_checkout(path, profile.source.record())
-    if profile.id == CURRENT:
+    if profile.maintained_runtime:
         require(not git(path, "status", "--porcelain=v1", "--untracked-files=normal"), "unexpected local source files")
         require(git(path, "rev-list", "--parents", "-n1", "HEAD").decode().split() ==
                 [profile.source.commit, profile.parent.commit] and identity(path, "HEAD^") == profile.parent.record(),

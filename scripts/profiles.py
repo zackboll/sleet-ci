@@ -1,10 +1,11 @@
 """Reviewed qualification requirements. Profile selection is independent of results."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 HISTORICAL = "frozen-2026.10.02-r1"
 CURRENT = "sleet-2026.11.01-r1"
+STACKED = "sleet-2026.11.01-runtime-stacked-r1"
 ARCHES = ("amd64", "arm64")
 PATH_ENV = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 HARNESS_REPO = "registry.gitlab.com/open-arsenal/ams-gra/hello-world-sk/test/la-cal-harness"
@@ -53,6 +54,11 @@ class Profile:
     glibc_after: str
     bases: tuple[BaseImage, ...] = ()
     rpm_script_sha256: str | None = None
+    nonpublishing_hosted: bool = False
+
+    @property
+    def maintained_runtime(self):
+        return self.rpm_script_sha256 is not None
 
     def harness(self):
         return {"repository": HARNESS_REPO, "tag": self.harness_tag, "index": f"sha256:{self.harness_index}",
@@ -71,7 +77,7 @@ INVENTORIES = dict(cert_count=72,
                    outcomes=(260, 8535))
 OLD_LOCK = "be57e8d7934fced9cc04ebc9c34c0bdd525e18b597d44d9b012ce8d789e08437"
 NEW_LOCK = "08a0646067e01f5f96ba2cb20fe3cf89887e66586f44f8fc27f6c43e6ada4472"
-PROFILES = MappingProxyType({
+_PROFILES = {
     HISTORICAL: Profile(
         HISTORICAL, Source("bb69f424c466a1f4fb2280e1bd8d6970d7ff2436", "937cfb3615fa6b8ecc25903c2cf32ccf43f3d684", OLD_LOCK),
         Source("53393423af7078000b07176a24bf4b838fbe8e48", "20fc993bd5860c53c5cc1edd2063c6a3ac2bdd60", OLD_LOCK),
@@ -104,7 +110,12 @@ PROFILES = MappingProxyType({
         rpm_script_sha256="de8b124373bb0e505b3d762d0c609619ef3e24d5b1d36a7519c9c38489c739e0",
         **INVENTORIES,
     ),
-})
+}
+PROFILES = MappingProxyType({**_PROFILES, STACKED: replace(
+    _PROFILES[CURRENT], id=STACKED, nonpublishing_hosted=True,
+    source=Source("033732d98017e93bd29fbb0bb57883ae1f589147", "8c20166de7f57cc349f303b42236a1993fd19554", NEW_LOCK),
+    parent=Source("1922565ad89794fa7e92e3593a73ee8b5350b31e", "24a22c24725c2d902c02520974f8ae213d990f57", NEW_LOCK),
+)})
 
 
 def profile_by_id(name):

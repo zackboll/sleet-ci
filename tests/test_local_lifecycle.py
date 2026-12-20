@@ -34,7 +34,7 @@ class LifecycleBindingTests(unittest.TestCase):
             (path / "logs" / f"{name}.log").touch()
         layer_id = "sha256:" + "a" * 64
         rootfs = {"Type": "layers", "Layers": [layer_id]}
-        runtime = config(profile)
+        runtime = config(profile) | {"Labels": native.RUNTIME_SCHEMA_LABELS.copy()}
         cfg = path / "runtime.config.json"
         p.write_json(cfg, {"architecture": arch, "os": "linux", "config": runtime,
                            "rootfs": {"type": "layers", "diff_ids": [layer_id]}})

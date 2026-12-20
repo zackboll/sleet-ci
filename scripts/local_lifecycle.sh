@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Run only the current profile's native lifecycle/CERT gates. No image pulls or publication.
+# Run native maintenance lifecycle/CERT gates. No image pulls or publication.
 set -Eeuo pipefail
-[[ $# == 5 ]] || { echo 'usage: local_lifecycle.sh ARCH DETACHED_SOURCE NATIVE_EVIDENCE_DIR RUNTIME_CONFIG_ID NEW_EVIDENCE_DIR' >&2; exit 2; }
+[[ $# == 5 || $# == 6 ]] || { echo 'usage: local_lifecycle.sh ARCH DETACHED_SOURCE NATIVE_EVIDENCE_DIR RUNTIME_CONFIG_ID NEW_EVIDENCE_DIR [HOSTED_CONTROLLER]' >&2; exit 2; }
 arch=$1 runtime=$4
 source_dir=$(realpath -e -- "$2")
 native=$(realpath -e -- "$3")
@@ -28,17 +28,21 @@ record() {
 }
 
 ctl=$ev/controller.json
-python3 "$ci/scripts/provenance.py" local-controller "$source_dir" "$ctl"
+if [[ $# == 6 ]]; then
+    python3 "$ci/scripts/hosted.py" lifecycle-controller "$6" "$source_dir" "$ctl"
+else
+    python3 "$ci/scripts/provenance.py" local-controller "$source_dir" "$ctl"
+fi
 py=(python3 "$ci/scripts/native_evidence.py" "$ctl" "$ev" "$arch")
 "${py[@]}" source "$source_dir"
 podman image inspect "$runtime" > "$ev/runtime.podman-inspect.json"
 record runtime_binding "${py[@]}" local-runtime "$native" "$ev/runtime.podman-inspect.json" "$runtime"
-podman info --format '{{.Host.Arch}} {{.Host.OCIRuntime.Name}} {{.Host.NetworkBackend}} {{.Host.RootlessNetworkCmd}}' > "$ev/container-tools.txt"
+podman info --format '{{.Host.Arch}} {{.Host.OCIRuntime.Name}} {{.Host.NetworkBackend}}' > "$ev/container-tools.txt"
 podman version >> "$ev/container-tools.txt"
 harness="registry.gitlab.com/open-arsenal/ams-gra/hello-world-sk/test/la-cal-harness@$("${py[@]}" harness-digest)"
 podman image inspect "$harness" > "$ev/harness.podman-inspect.json"
-"${py[@]}" harness "$ev/harness.podman-inspect.json"
-work=$(mktemp -d)
+record harness_image "${py[@]}" harness "$ev/harness.podman-inspect.json"
+work=$(mktemp -d "${RUNNER_TEMP:-/tmp}/sleet-lifecycle.XXXXXXXX")
 net=sleet-local-${work##*.}
 broker=$net-broker
 network_created=0 broker_created=0

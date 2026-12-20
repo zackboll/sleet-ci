@@ -11,13 +11,16 @@ import subprocess
 import tomllib
 
 from image_content import MANIFEST_MEDIA, blob_path, verify_blobs
-from profiles import ARCHES, CURRENT, HISTORICAL, PROFILES
+from profiles import ARCHES, HISTORICAL, PROFILES
 from provenance import (SCHEMA_FILES, SCHEMA_REF, SCHEMA_REPO, SCHEMA_VERSION, digest, qualification_profile,
                         read_json, require, sha, write_json)
 from runtime_evidence import check_health, filesystem, rpm_report, runtime_config, sbom_binding
 
 MAIN = "UCI_MessageDefinitions_v2_5_0.xsd"
 XS_PATH = f"/opt/sleet/spec/{SCHEMA_VERSION}/{MAIN}"
+RUNTIME_SCHEMA_LABELS = {f"org.sleet.uci.{key}": value for key, value in {
+    "schema_version": SCHEMA_VERSION, "schema_filename": MAIN, "repo": SCHEMA_REPO, "ref": SCHEMA_REF,
+}.items()}
 FROZEN = PROFILES[HISTORICAL]
 HEALTH_TEST = list(FROZEN.health_test)
 VALIDATION = frozenset("builder_environment builder_tools fmt clippy doc generator build test gate audit deny advisory_db licenses "
@@ -68,12 +71,13 @@ def image_info(ev, kind, image_digest, local_image, arch, registry, pulled_path,
     blobs = verify_blobs(registry, manifest)
     write_json(ev / f"{kind}.content.json", {"manifest_digest": image_digest, "platform": arch,
                "pulled_config_id": manifest["config"]["digest"], "blobs": blobs})
-    destination = Path(transfer) / kind
-    destination.mkdir(parents=True)
-    for entry in blobs:
-        path = destination / entry["digest"]
-        if not path.exists():
-            shutil.copyfile(blob_path(registry, entry["digest"]), path)
+    if not profile.nonpublishing_hosted:
+        destination = Path(transfer) / kind
+        destination.mkdir(parents=True)
+        for entry in blobs:
+            path = destination / entry["digest"]
+            if not path.exists():
+                shutil.copyfile(blob_path(registry, entry["digest"]), path)
     write_json(ev / f"{kind}.image.json", {
         "digest": image_digest, "local_id": local_id, "mediaType": manifest["mediaType"],
         "size": manifest_file.stat().st_size, "platform": {"architecture": arch, "os": "linux"},
@@ -87,7 +91,7 @@ def healthcheck(info, profile=FROZEN):
                   if key in obj and obj[key] is not None]
     require(candidates and all(isinstance(h, dict) and h.get("Test") == list(profile.health_test) for h in candidates),
             "runtime healthcheck absent, incorrect or conflicting")
-    if profile.id == CURRENT:
+    if profile.maintained_runtime:
         for item in candidates:
             check_health(item, profile)
     return candidates[0]
@@ -105,7 +109,7 @@ def lifecycle_input(native, ctl, arch):
     from verdict import MACHINES, image_descriptor
 
     profile = qualification_profile(ctl)
-    require(profile.id == CURRENT, "lifecycle binding requires the current local profile")
+    require(profile.maintained_runtime, "lifecycle binding requires a reviewed maintenance profile")
     machine, runner_arch = MACHINES[arch]
     context = read_json(native / "context.json")
     require(context == {"campaign": ctl, "architecture": arch, "host_machine": machine,
@@ -144,7 +148,7 @@ def bind_lifecycle_runtime(native, ctl, arch, info, requested_id):
     # The local Podman manifest digest can differ. The exact registry config
     # hash and its uncompressed layer IDs identify the image exercised locally.
     check_selected(info, manifest, config, arch)
-    profile = PROFILES[CURRENT]
+    profile = qualification_profile(ctl)
     runtime_config(config["config"], profile)
     runtime_config(info["Config"] | {"Healthcheck": healthcheck(info, profile)}, profile)
     return {"scope": "lifecycle-only", "native_input": actual}
@@ -161,9 +165,8 @@ def inspect_image(ev, kind, path, arch, ref, profile=FROZEN):
     if kind == "runtime":
         require(config["User"] == "1000" and config["Entrypoint"] == ["sleet"], "runtime user/entrypoint mismatch")
         labels = info.get("Labels") or config["Labels"]
-        for key, value in {"schema_version": SCHEMA_VERSION, "schema_filename": MAIN, "repo": SCHEMA_REPO,
-                           "ref": SCHEMA_REF}.items():
-            require(labels.get(f"org.sleet.uci.{key}") == value, f"incorrect runtime schema label {key}")
+        for key, value in RUNTIME_SCHEMA_LABELS.items():
+            require(labels.get(key) == value, f"incorrect runtime schema label {key}")
         config = config | {"Healthcheck": healthcheck(info, profile)}
         runtime_config(config, profile)
         write_json(ev / "runtime-filesystem.json", filesystem(podman, ref, arch))
@@ -177,8 +180,8 @@ def inspect_image(ev, kind, path, arch, ref, profile=FROZEN):
     else:
         # The old selective COPY and the current COPY . . have different contracts.
         files = ("Makefile", "INTENT.md", "CONTRIBUTING.md")
-        checks = " && ".join(f"test {'-s' if profile.id == CURRENT else '! -e'} /build/{name}" for name in files)
-        if profile.id == CURRENT:
+        checks = " && ".join(f"test {'-s' if profile.maintained_runtime else '! -e'} /build/{name}" for name in files)
+        if profile.maintained_runtime:
             checks += " && . /etc/os-release && test \"$ID:$VERSION_ID\" = almalinux:10.2"
         podman("run", "--rm", "--network", "none", "--entrypoint", "/bin/sh", ref, "-ec", checks)
     hashes = checksums(podman("run", "--rm", "--network", "none", "--entrypoint", "/usr/bin/sha256sum", ref,
@@ -201,7 +204,7 @@ def source_contract(source, profile=FROZEN):
     makefile = (source / "Makefile").read_text()
     require(rust["channel"] == profile.rust and {"rustfmt", "clippy"} <= set(rust["components"]), "source Rust pin changed")
     audit, deny, about = profile.cargo_tools
-    if profile.id == CURRENT:
+    if profile.maintained_runtime:
         require(digest(recipe.encode()) == profile.recipe_sha256 and
                 digest((source / "scripts/update-runtime-rpms.sh").read_bytes()) == profile.rpm_script_sha256,
                 "current runtime recipe differs from reviewed objects")
@@ -217,7 +220,7 @@ def source_contract(source, profile=FROZEN):
 
 
 def base_images(ev, profile, arch):
-    require(profile.id == CURRENT, "base verification requires the current profile")
+    require(profile.maintained_runtime, "base verification requires a reviewed maintenance profile")
     records = []
     for base in profile.bases:
         child = base.ref(arch)
@@ -248,8 +251,10 @@ def main():
             init_context(ev, ctl, arch)
         case "finish" | "finish-pull", []:
             expected = NATIVE if args.command == "finish" else PULL
-            if profile.id == CURRENT and args.command == "finish":
+            if profile.maintained_runtime and args.command == "finish":
                 expected = expected | {"base_images", "lifecycle_input"}
+            if profile.nonpublishing_hosted and args.command == "finish":
+                expected |= {"locked_dependencies", "builder_inspect"}
             results = {p.name: int(p.read_text()) for p in (ev / "results").iterdir()}
             write_json(ev / "results.json", results)
             require(expected <= results.keys(), f"missing results: {sorted(expected - results.keys())}")
@@ -280,7 +285,7 @@ def main():
         case "builder-tools", []:
             print(profile.rust, *profile.cargo_tools)
         case "base-refs", []:
-            require(profile.id == CURRENT, "base overrides are only supported for the current profile")
+            require(profile.maintained_runtime, "base overrides require a reviewed maintenance profile")
             print(*(base.ref(arch) for base in profile.bases))
         case "base-images", []:
             base_images(ev, profile, arch)
@@ -308,7 +313,7 @@ def main():
             from verdict import cert_junit, harness_check
 
             result = harness_check(ev, arch, profile)
-            if profile.id == CURRENT:
+            if profile.maintained_runtime:
                 result["smoke"] = cert_junit(ev / "junit-smoke.xml", profile.cert_count, profile.cert_inventory)
             write_json(ev / "cert.json", result)
         case _:

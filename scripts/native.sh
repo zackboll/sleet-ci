@@ -95,13 +95,11 @@ tools() {
         amd64:x86_64:X64:Linux:amd64|arm64:aarch64:ARM64:Linux:arm64) ;;
         *) printf 'Native architecture mismatch\n'; return 1 ;;
     esac
-    hostnamectl || :
-    uname -a
+    if [[ $scope != hosted-nonpublishing ]]; then hostnamectl || :; uname -a; id; fi
     cat /etc/os-release
     git --version && python3 --version && make --version && podman version && buildah --version && curl --version || return
     podman info --format 'rootless={{.Host.Security.Rootless}} runtime={{.Host.OCIRuntime.Name}}' &&
         podman unshare cat /proc/self/uid_map /proc/self/gid_map || return
-    id
     for name in trivy syft cyclonedx; do "$name" --version || return; done
     printf 'runner_arch=%s\nmachine=%s\n' "$RUNNER_ARCH" "$machine"
     flags=$(podman run --rm --network none --entrypoint /bin/sh "$registry_image" -c 'uname -m') || return
@@ -118,15 +116,15 @@ qualification_profile(ctl)
 print(ctl.get("scope", "hosted"))
 PY
 )
-if [[ $scope == local ]]; then
-    # Never mix archived records or a seal from a previous local campaign.
+if [[ $scope == local || $scope == hosted-nonpublishing ]]; then
+    # Never mix archived records or a seal from another maintenance campaign.
     mkdir -- "$ev"
 fi
 mkdir -p "$ev/results" "$ev/logs"
 tmp=$(mktemp -d "$RUNNER_TEMP/sleet.XXXXXXXX")
 trap cleanup EXIT
 disk initial
-if [[ $scope == local ]]; then
+if [[ $scope == local || $scope == hosted-nonpublishing ]]; then
     # Names/port below are fixed. Do not use the development user's ordinary store.
     : "${SLEET_LOCAL_ISOLATED_STORE:?local native build requires a disposable Podman store}"
     [[ $(podman info --format '{{.Store.GraphRoot}}:{{.Host.Security.Rootless}}') == "$SLEET_LOCAL_ISOLATED_STORE:true" && $(id -u) != 0 ]]
@@ -154,7 +152,11 @@ record builder_build podman build --layers=false --format docker "${label[@]}" "
     -f "$source_dir/Containerfile" "$source_dir"
 disk builder-built
 podman image inspect "$builder" > "$tmp/builder-inspect.json"
-"${py[@]}" inspect builder "$tmp/builder-inspect.json"
+if [[ $scope == hosted-nonpublishing ]]; then
+    record builder_inspect "${py[@]}" inspect builder "$tmp/builder-inspect.json"
+else
+    "${py[@]}" inspect builder "$tmp/builder-inspect.json"
+fi
 
 validation=(podman run -i --rm --userns=host --user 0:0 --entrypoint /bin/bash
     -v "$source_dir:/workspace:rw" -v "$ev:/evidence:rw"
@@ -165,6 +167,7 @@ validation=(podman run -i --rm --userns=host --user 0:0 --entrypoint /bin/bash
 [[ $(podman info --format '{{.Host.Security.Rootless}}') == true && $(id -u) != 0 ]]
 pins=$("${py[@]}" builder-tools)
 read -r -a versions <<< "$pins"
+if [[ $scope == hosted-nonpublishing ]]; then versions+=(nonpublishing); fi
 record validate "${validation[@]}" -s -- "${versions[@]}" < "$ci/scripts/validate.sh" || :
 record tracked_unchanged python3 "$ci/scripts/provenance.py" check "$ctl" "$source_dir"
 disk after-validation
@@ -196,7 +199,7 @@ for kind in builder runtime; do
     disk "after-$kind-catalog"
 done
 record final_source python3 "$ci/scripts/provenance.py" check "$ctl" "$source_dir"
-if [[ $scope == local ]]; then
+if [[ $scope == local || $scope == hosted-nonpublishing ]]; then
     # Keep diagnostic evidence even when the full native result is a failure.
     record lifecycle_input "${py[@]}" seal-lifecycle-input || :
 fi
