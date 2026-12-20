@@ -1,0 +1,4 @@
+Gitleaks receipt is from the corrected local scan. Semgrep reports and target inventory are preserved FORK-008 evidence, not fresh scans.
+combined rejected: sast: new, unrelated or duplicate findings
+Isolating the second rejection in a diagnostic copy only; no findings or policy changed in the retained record.
+gitleaks-only rejected: secrets: new, unrelated or duplicate findings

@@ -1,0 +1,18 @@
+{
+  "findings": [
+    {
+      "RuleID": "generic-api-key",
+      "File": "scripts/update-runtime-rpms.sh",
+      "StartLine": 19,
+      "EndLine": 19,
+      "Commit": "033732d98017e93bd29fbb0bb57883ae1f589147"
+    },
+    {
+      "RuleID": "generic-api-key",
+      "File": "sleet/src/server.rs",
+      "StartLine": 1258,
+      "EndLine": 1258,
+      "Commit": "e38f61d8ce0d75c8508434a52f2ed77c69cf6a3b"
+    }
+  ]
+}

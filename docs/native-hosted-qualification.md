@@ -147,6 +147,11 @@ and the Semgrep CLI finding remain unresolved under the stacked policy;
 complete coverage cannot approve them. The legacy qualification route and
 its archives do not consume the new evidence.
 
+The [FORK-013 formal disposition record](security-dispositions/fork-013.md)
+documents the owner's exact-source decision and accepted supplemental scope.
+It does not change this gate. The [governance proposal](security-disposition-process.md)
+describes what would require separate independent review and policy approval.
+
 ## Local validation and outstanding review
 
 - Rust `1.98.1` formatting, locked fetch/frozen metadata, strict Clippy
