@@ -48,8 +48,13 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def read_json(path):
-    return json.loads(Path(path).read_text())
+def read_json(path, *, reject_duplicates=False):
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        require(len(fields) == len(pairs), f"duplicate JSON fields in {Path(path).name}")
+        return fields
+
+    return json.loads(Path(path).read_text(), object_pairs_hook=unique_fields if reject_duplicates else None)
 
 
 def write_json(path, data):

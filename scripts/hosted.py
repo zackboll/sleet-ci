@@ -11,12 +11,13 @@ import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
 
-from native_evidence import LIFECYCLE_INPUT, NATIVE, bind_lifecycle_runtime, checksums
+from native_evidence import (LIFECYCLE_INPUT, MAIN, NATIVE, RUNTIME_SCHEMA_LABELS, bind_lifecycle_runtime,
+                             check_selected, checksums, healthcheck)
 from profiles import ARCHES, PROFILES, STACKED
 from provenance import (COMPANION, GITHUB, GITLAB, SCHEMA_DIR, SCHEMA_FILES, SCHEMA_REF, SCHEMA_REPO, SCHEMA_TREE,
-                        campaign_context, check_qualification_checkout, digest, fetch, git, hosted_controller,
-                        read_json, require, sha, verify_harness_index, write_json)
-from runtime_evidence import rpm_report
+                        SCHEMA_VERSION, campaign_context, check_qualification_checkout, digest, fetch, git,
+                        hosted_controller, qualification_profile, read_json, require, sha, verify_harness_index, write_json)
+from runtime_evidence import rpm_report, runtime_config
 from security_evidence import scan_gate
 from verdict import MACHINES, SECURITY, cert_junit, harness_check, image_descriptor, result_check
 from verify_archive import MAX_EXPANDED, MAX_ZIP, extract_zip
@@ -30,6 +31,10 @@ LIFECYCLE_GATES = frozenset("runtime_binding harness_image health_negative defau
                             "harness_remove network_remove final_source cert_verify".split())
 STAGES = {"prepare", "native", "security", "lifecycle", "cleanup"}
 KINDS = ("builder", "runtime")
+# The maintained recipe puts these in the builder stage, not the Micro runtime.
+BUILDER_ENV = {"RUSTUP_HOME": "/usr/local/rustup", "CARGO_HOME": "/usr/local/cargo", "CARGO_INCREMENTAL": "0",
+               "CARGO_TARGET_DIR": "/build/target", "CARGO_PROFILE_DEV_DEBUG": "0", "CARGO_PROFILE_TEST_DEBUG": "0",
+               "SLEET_SCHEMA_PATH": f"/build/spec/{SCHEMA_VERSION}/{MAIN}"}
 NATIVE_FILES = {"context.json", "base-images.json", LIFECYCLE_INPUT, "runtime-rpms.json", "runtime-filesystem.json",
                 "container-scan.json", "trivy-db.json", "results.json", "THIRD_PARTY_LICENSES.html", "Sleet-LICENSE",
                 "UCI-LICENSE"} | {f"{kind}.{part}.json" for kind in KINDS for part in
@@ -269,7 +274,70 @@ def archive_check(path, ctl, arch):
     return qualification_check(path, ctl, arch) | {"archive_sha256": digest((path / "archive.json").read_bytes())}
 
 
+def role_config(info, kind, profile):
+    config = info.get("Config")
+    require(isinstance(config, dict), f"missing {kind} image configuration")
+    entries = config.get("Env")
+    require(isinstance(entries, list) and all(isinstance(row, str) and row.partition("=")[0] and "=" in row
+                                             for row in entries), f"missing or invalid {kind} image environment")
+    env = dict(row.split("=", 1) for row in entries)
+    require(len(env) == len(entries), f"ambiguous {kind} image environment")
+    commands = []
+    for key in ("Entrypoint", "Cmd"):
+        value = config.get(key)
+        require(value is None or (isinstance(value, list) and all(isinstance(arg, str) for arg in value)),
+                f"invalid {kind} image {key}")
+        commands.append(value or [])
+    entrypoint, cmd = commands
+    user, workdir, labels = config.get("User"), config.get("WorkingDir"), config.get("Labels")
+    require(user is None or isinstance(user, str), f"invalid {kind} image user")
+    if kind == "builder":
+        require(workdir == "/build" and user in (None, "", "0", "root") and not entrypoint,
+                "wrong builder startup configuration")
+        require(all(env.get(key) == value for key, value in BUILDER_ENV.items()) and
+                env.get("PATH", "").split(":", 1)[0] == "/usr/local/cargo/bin", "wrong builder toolchain or schema environment")
+        require(all(obj.get(key) is None for obj in (info, config) for key in ("Healthcheck", "HealthCheck")),
+                "unexpected builder healthcheck")
+    else:
+        runtime_config(config | {"Healthcheck": healthcheck(info, profile)}, profile)
+        require(isinstance(labels, dict) and all(labels.get(key) == value for key, value in RUNTIME_SCHEMA_LABELS.items()),
+                "wrong runtime schema labels")
+    return workdir, user or "", entrypoint, cmd, env, labels
+
+
+def verify_image_roles(native, arch, profile):
+    # Reuse the shared manifest/config hashes, content inventory, schema,
+    # and role-specific SBOM checks without altering the historical verifier.
+    images = {kind: image_descriptor(native, kind, arch, profile) for kind in KINDS}
+    manifests = {kind: read_json(native / f"{kind}.manifest.json") for kind in KINDS}
+    require(images["builder"]["digest"] != images["runtime"]["digest"] and
+            manifests["builder"]["config"]["digest"] != manifests["runtime"]["config"]["digest"],
+            "builder and runtime must have distinct manifest and config identities")
+    release_hashes = {}
+    for kind, manifest in manifests.items():
+        config = read_json(native / f"{kind}.config.json")
+        inspection = read_json(native / f"{kind}.inspect.json")
+        image = read_json(native / f"{kind}.image.json")
+        check_selected(inspection, manifest, config, arch)
+        require(image["local_id"] == manifest["config"]["digest"] and image["mediaType"] == manifest["mediaType"],
+                f"{kind} image identity differs from the inspected config or manifest")
+        layers = config["rootfs"]["diff_ids"]
+        require(config["rootfs"]["type"] == inspection["RootFS"]["Type"] == "layers" and
+                isinstance(layers, list) and len(layers) == len(manifest["layers"]) and
+                all(re.fullmatch(r"sha256:[0-9a-f]{64}", layer) for layer in layers) and
+                all(type(layer["size"]) is int and layer["size"] > 0 and re.fullmatch(r"sha256:[0-9a-f]{64}", layer["digest"])
+                    for layer in manifest["layers"]), f"inconsistent {kind} layer inventory")
+        require(role_config({"Config": config.get("config")}, kind, profile) ==
+                role_config(inspection | {"Config": inspection.get("config")}, kind, profile),
+                f"{kind} configuration differs from inspection")
+        release_hashes[kind] = inspection["release_sha256"]
+    require(release_hashes["builder"] == release_hashes["runtime"], "runtime binary differs from builder")
+    return images
+
+
 def qualification_check(path, ctl, arch):
+    profile = qualification_profile(ctl)
+    require(profile.id == STACKED, "image-role qualification requires the stacked hosted profile")
     native, security, lifecycle = (path / folder for folder in ("evidence", "security-evidence", "lifecycle"))
     require(read_json(native / "context.json") == read_json(security / "context.json") ==
             {"campaign": ctl, **architecture_context(arch)} and read_json(lifecycle / "controller.json") == ctl,
@@ -284,9 +352,7 @@ def qualification_check(path, ctl, arch):
             [row["ref"] for row in bases["images"]] == [base.ref(arch) for base in PROFILE.bases], "wrong native bases")
     for row in bases["images"]:
         sha(row["id"], 64)
-    images = {kind: image_descriptor(native, kind, arch, PROFILE) for kind in KINDS}
-    require(read_json(native / "builder.inspect.json")["release_sha256"] ==
-            read_json(native / "runtime.inspect.json")["release_sha256"], "runtime binary differs from builder")
+    images = verify_image_roles(native, arch, profile)
     require(read_json(native / "runtime-rpms.json") == rpm_report(native, arch, PROFILE), "invalid signed RPM evidence")
     scan = read_json(native / "container-scan.json")
     require(scan["Results"] and not any(result.get("Vulnerabilities") for result in scan["Results"]), "runtime scan found vulnerabilities")

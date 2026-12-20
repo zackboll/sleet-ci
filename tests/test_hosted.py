@@ -5,8 +5,6 @@ from dataclasses import replace
 import os
 from pathlib import Path
 import re
-import shutil
-import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -18,10 +16,10 @@ from test_workflow import routing
 import hosted as h
 import native_evidence as native
 import provenance as p
-from profiles import ARCHES, STACKED
+from profiles import ARCHES, HISTORICAL, PROFILES, STACKED
 from runtime_evidence import FILES, GLIBC, RPM_ARCH, rpm_report, sbom_binding
 import shared
-from verdict import inventory_hash, variant_identities
+from verdict import MANIFEST_MEDIA, image_descriptor, inventory_hash, variant_identities
 
 
 CAMPAIGN = {"companion_repository": p.COMPANION, "ci_commit": "a" * 40, "ci_tree": "b" * 40,
@@ -125,6 +123,45 @@ class HostedEvidenceTests(unittest.TestCase):
             h.write_text(path / "results" / name, "0\n")
             h.write_text(path / "logs" / f"{name}.log", "")
 
+    @staticmethod
+    def write_image(build, kind, arch, config, manifest, inspection, bom):
+        cfg = build / f"{kind}.config.json"
+        p.write_json(cfg, config)
+        config_id = "sha256:" + p.digest(cfg.read_bytes())
+        manifest = manifest | {"config": {"digest": config_id, "size": cfg.stat().st_size}}
+        mf = build / f"{kind}.manifest.json"
+        p.write_json(mf, manifest)
+        child = "sha256:" + p.digest(mf.read_bytes())
+        p.write_json(build / f"{kind}.inspect.json", inspection | {"Id": config_id.removeprefix("sha256:")})
+        p.write_json(build / f"{kind}.image.json", {"digest": child, "local_id": config_id, "mediaType": MANIFEST_MEDIA,
+                     "size": mf.stat().st_size, "platform": {"architecture": arch, "os": "linux"}})
+        p.write_json(build / f"{kind}.content.json", {"manifest_digest": child, "pulled_config_id": config_id,
+                     "platform": arch, "blobs": [manifest["config"], *manifest["layers"]]})
+        bom["metadata"] = {"component": {"type": "container", "name": f"127.0.0.1:5500/sleet/{kind}", "version": child}}
+        p.write_json(build / f"{kind}.cdx.json", bom)
+        p.write_json(build / f"{kind}.sbom.json", sbom_binding(build, kind, arch, child, h.PROFILE))
+
+    def builder_fixture(self, build, arch):
+        # From the reviewed builder recipe; do not derive expected values from the verifier.
+        env = ["LANG=C.UTF-8", "PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+               "RUSTUP_HOME=/usr/local/rustup", "CARGO_HOME=/usr/local/cargo", "CARGO_INCREMENTAL=0",
+               "CARGO_TARGET_DIR=/build/target", "CARGO_PROFILE_DEV_DEBUG=0", "CARGO_PROFILE_TEST_DEBUG=0",
+               "SLEET_SCHEMA_PATH=/build/spec/002.5.0/UCI_MessageDefinitions_v2_5_0.xsd"]
+        startup = {"WorkingDir": "/build", "Cmd": ["/bin/bash"], "Env": env,
+                   "Labels": {"org.opencontainers.image.source": "https://github.com/zackboll/sleet-ci"}}
+        layers = ["sha256:" + p.digest(f"{arch} builder base layer".encode()),
+                  "sha256:" + p.digest(f"{arch} builder output layer".encode())]
+        config = {"architecture": arch, "os": "linux", "config": startup | {"User": "", "Entrypoint": []},
+                  "rootfs": {"type": "layers", "diff_ids": layers}}
+        inspection = {"Architecture": arch, "Os": "linux", "RootFS": {"Type": "layers", "Layers": layers},
+                      "config": startup, "schema_files": p.SCHEMA_FILES, "release_sha256": "c" * 64}
+        manifest = {"schemaVersion": 2, "mediaType": MANIFEST_MEDIA, "layers": [
+            {"digest": "sha256:" + p.digest(f"compressed {layer}".encode()), "size": 1000}
+            for layer in layers]}
+        bom = {"bomFormat": "CycloneDX", "specVersion": "1.6", "components": [
+            {"name": "gcc", "purl": f"pkg:rpm/gcc?arch={RPM_ARCH[arch]}"}]}
+        self.write_image(build, "builder", arch, config, manifest, inspection, bom)
+
     def exported_fixture(self, arch):
         ci = self.root / arch
         build, scan, life = (ci / x for x in ("evidence", "security-evidence", "lifecycle"))
@@ -136,12 +173,7 @@ class HostedEvidenceTests(unittest.TestCase):
         update = profile.bases[-1]
         p.write_json(build / "base-images.json", {"architecture": arch, "update_index": f"{update.tag}@sha256:{update.index}",
                      "images": [{"ref": base.ref(arch), "id": "a" * 64} for base in profile.bases]})
-        for part in ("manifest", "config", "inspect", "content", "image"):
-            shutil.copyfile(build / f"runtime.{part}.json", build / f"builder.{part}.json")
-        bom = p.read_json(build / "runtime.cdx.json")
-        bom["metadata"]["component"]["name"] = "127.0.0.1:5500/sleet/builder"
-        p.write_json(build / "builder.cdx.json", bom)
-        p.write_json(build / "builder.sbom.json", sbom_binding(build, "builder", arch, child, profile))
+        self.builder_fixture(build, arch)
         machine = RPM_ARCH[arch]
         before = {"almalinux-release": ["0:10.3-15.el10", machine], "gpg-pubkey": ["0:c2a1e572-668fe8ef", "(none)"],
                   **{pkg: [profile.glibc_before, machine] for pkg in sorted(GLIBC)}}
@@ -226,6 +258,12 @@ class HostedEvidenceTests(unittest.TestCase):
             result = h.verify(self.archives, self.ctl)
             self.assertEqual(set(result["architectures"]), set(ARCHES))
             self.assertFalse(result["publication"])
+            for arch, folder in zip(ARCHES, (amd64, arm64), strict=True):
+                images = result["architectures"][arch]["images"]
+                self.assertNotEqual(images["builder"]["digest"], images["runtime"]["digest"])
+                for kind in h.KINDS:
+                    sbom = p.read_json(folder / "evidence" / f"{kind}.sbom.json")
+                    self.assertEqual((images[kind]["digest"], arch), (sbom["image_digest"], sbom["architecture"]))
             out = self.root / "verdict.json"
             p.write_json(out, result)
             zips = self.root / "zips"
@@ -243,6 +281,131 @@ class HostedEvidenceTests(unittest.TestCase):
                 archive.writestr("rejection.json", "{}")
             with self.assertRaisesRegex(ValueError, "terminal verdict"):
                 h.verify_zips(zips, self.ctl)
+
+    @staticmethod
+    def image_records(path, kind):
+        return [p.read_json(path / f"{kind}.{part}.json") for part in ("config", "manifest", "inspect", "cdx")]
+
+    def assert_archive_rejects(self, archive, arch, profile, message):
+        envelope = archive / "archive.json"
+        p.write_json(envelope, p.read_json(envelope) | {"files": h.inventory(archive)})
+        with patch.object(h, "PROFILE", profile), self.assertRaisesRegex(ValueError, message):
+            h.archive_check(archive, self.ctl, arch)
+
+    def test_rejects_duplicate_manifest_or_config_even_with_role_named_sbom(self):
+        for arch in ARCHES:
+            archive, profile = self.exported_fixture(arch)
+            native_path = archive / "evidence"
+            for recompressed in (False, True):
+                with self.subTest(arch=arch, recompressed=recompressed):
+                    config, manifest, inspection, bom = self.image_records(native_path, "runtime")
+                    if recompressed:
+                        manifest["layers"][0]["digest"] = "sha256:" + "d" * 64
+                    self.write_image(native_path, "builder", arch, config, manifest, inspection, bom)
+                    # Each role still satisfies the shared descriptor check on its own.
+                    builder = image_descriptor(native_path, "builder", arch, profile)
+                    runtime = image_descriptor(native_path, "runtime", arch, profile)
+                    self.assertEqual(builder["digest"] != runtime["digest"], recompressed)
+                    self.assert_archive_rejects(archive, arch, profile, "distinct manifest and config identities")
+
+    def test_rejects_reassigned_configurations_even_with_consistent_identity_records(self):
+        for arch in ARCHES:
+            archive, profile = self.exported_fixture(arch)
+            path = archive / "evidence"
+            records = {kind: self.image_records(path, kind) for kind in h.KINDS}
+            for kind, other, message in (("builder", "runtime", "builder startup"), ("runtime", "builder", "runtime healthcheck")):
+                with self.subTest(arch=arch, kind=kind):
+                    cfg, manifest, inspection, bom = copy.deepcopy(records[kind])
+                    cfg["config"] = records[other][0]["config"]
+                    inspection["config"] = records[other][2]["config"]
+                    self.write_image(path, kind, arch, cfg, manifest, inspection, bom)
+                    self.assert_archive_rejects(archive, arch, profile, message)
+                    self.write_image(path, kind, arch, *copy.deepcopy(records[kind]))
+
+    def test_rejects_missing_incompatible_or_conflicting_role_configuration(self):
+        for arch in ARCHES:
+            archive, profile = self.exported_fixture(arch)
+            path = archive / "evidence"
+            for kind, field, change, message in (
+                ("builder", "WorkingDir", None, "builder startup"),
+                ("builder", "Env", ["CARGO_HOME=/usr/local/cargo"], "builder toolchain or schema"),
+                ("builder", "Env", ["CARGO_HOME=/usr/local/cargo", "CARGO_HOME=/other"], "ambiguous builder"),
+                ("builder", "Cmd", ["/bin/false"], "builder configuration differs"),
+                ("runtime", "Healthcheck", None, "runtime healthcheck"),
+                ("runtime", "HealthCheck", {"Test": ["NONE"]}, "runtime healthcheck"),
+                ("runtime", "Healthcheck", {"Test": ["CMD", "/usr/local/bin/sleet", "--health-check"],
+                                           "Interval": 10**10, "Timeout": 3 * 10**9, "Retries": 3}, "health-check timing"),
+                ("runtime", "Labels", {}, "runtime schema labels"),
+                ("runtime", "Env", list(PROFILES[HISTORICAL].runtime_env), "reviewed Micro contract"),
+                ("runtime", "User", "0", "wrong runtime startup"),
+            ):
+                with self.subTest(arch=arch, kind=kind, field=field, change=change):
+                    original = self.image_records(path, kind)
+                    cfg, manifest, inspection, bom = copy.deepcopy(original)
+                    if change is None:
+                        del cfg["config"][field]
+                    else:
+                        cfg["config"][field] = change
+                    self.write_image(path, kind, arch, cfg, manifest, inspection, bom)
+                    self.assert_archive_rejects(archive, arch, profile, message)
+                    self.write_image(path, kind, arch, *original)
+
+    def test_rejects_missing_or_ambiguous_inspection_configuration(self):
+        for arch in ARCHES:
+            archive, profile = self.exported_fixture(arch)
+            for kind in h.KINDS:
+                with self.subTest(arch=arch, kind=kind):
+                    inspection = archive / "evidence" / f"{kind}.inspect.json"
+                    original = inspection.read_text()
+                    record = p.read_json(inspection)
+                    del record["config"]
+                    p.write_json(inspection, record)
+                    self.assert_archive_rejects(archive, arch, profile, f"missing {kind} image configuration")
+                    # A last-key-wins parser would see the original valid configuration.
+                    inspection.write_text(original.replace("{", '{"config": {},', 1))
+                    self.assert_archive_rejects(archive, arch, profile, "duplicate JSON fields")
+                    inspection.write_text(original)
+
+                    inventory = archive / "evidence" / f"{kind}.content.json"
+                    original = inventory.read_text()
+                    inventory.write_text(original.replace("{", '{"blobs": [],', 1))
+                    self.assert_archive_rejects(archive, arch, profile, "duplicate JSON fields")
+                    inventory.write_text(original)
+
+    def test_rejects_inconsistent_image_associations_or_release_hashes(self):
+        for arch in ARCHES:
+            archive, profile = self.exported_fixture(arch)
+            path = archive / "evidence"
+            for kind in h.KINDS:
+                for part, field, change, message in (
+                    ("inspect", "Id", "0" * 64, "selected child config"),
+                    ("inspect", "Os", "darwin", "selected child config"),
+                    ("inspect", "Architecture", "arm64" if arch == "amd64" else "amd64", "image inspection mismatch"),
+                    ("inspect", "RootFS", {"Type": "layers", "Layers": []}, "image config content"),
+                    ("inspect", "release_sha256", "0" * 64, "runtime binary differs"),
+                    ("image", "local_id", "sha256:" + "0" * 64, "image identity differs"),
+                    ("image", "mediaType", "other", "image identity differs"),
+                    ("content", "pulled_config_id", "sha256:" + "0" * 64, "content verification"),
+                    ("content", "blobs", [], "content verification"),
+                    ("sbom", "image_digest", "sha256:" + "0" * 64, "SBOM binding"),
+                ):
+                    with self.subTest(arch=arch, kind=kind, part=part, field=field):
+                        file = path / f"{kind}.{part}.json"
+                        record = p.read_json(file)
+                        p.write_json(file, record | {field: change})
+                        self.assert_archive_rejects(archive, arch, profile, message)
+                        p.write_json(file, record)
+
+    def test_hosted_verification_does_not_accept_current_or_historical_controller(self):
+        historical = {"source": p.MAINTENANCE, "requested_ref": p.MAINTENANCE["commit"],
+                      "runtime_recipe": p.MAINTENANCE_RECIPE, "remote_sources": {p.GITHUB: p.MAINTENANCE, p.GITLAB: p.MAINTENANCE},
+                      "harness": PROFILES[HISTORICAL].harness()}
+        for ctl in (historical, p.local_controller()):
+            self.assertNotEqual(p.qualification_profile(ctl).id, STACKED)
+            for arch in ARCHES:
+                with self.subTest(arch=arch, profile=ctl.get("profile", HISTORICAL)), \
+                     self.assertRaisesRegex(ValueError, "requires the stacked hosted profile"):
+                    h.qualification_check(self.root, ctl, arch)
 
     def test_archive_rejects_stage_gate_profile_and_attempt_mixups(self):
         archive, profile = self.exported_fixture("amd64")

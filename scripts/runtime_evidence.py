@@ -134,7 +134,7 @@ def rpm_report(path, arch, profile=FROZEN, registry="127.0.0.1:5500"):
 
 def sbom_binding(path, kind, arch, image, profile=FROZEN, registry="127.0.0.1:5500"):
     cdx = path / f"{kind}.cdx.json"
-    bom = read_json(cdx)
+    bom = read_json(cdx, reject_duplicates=profile.nonpublishing_hosted)
     require(bom["bomFormat"] == "CycloneDX" and bom["specVersion"] == "1.6" and bom["components"],
             "expected a nonempty CycloneDX 1.6 inventory")
     if profile.maintained_runtime:

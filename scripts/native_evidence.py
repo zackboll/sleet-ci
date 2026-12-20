@@ -18,6 +18,9 @@ from runtime_evidence import check_health, filesystem, rpm_report, runtime_confi
 
 MAIN = "UCI_MessageDefinitions_v2_5_0.xsd"
 XS_PATH = f"/opt/sleet/spec/{SCHEMA_VERSION}/{MAIN}"
+RUNTIME_SCHEMA_LABELS = {f"org.sleet.uci.{key}": value for key, value in {
+    "schema_version": SCHEMA_VERSION, "schema_filename": MAIN, "repo": SCHEMA_REPO, "ref": SCHEMA_REF,
+}.items()}
 FROZEN = PROFILES[HISTORICAL]
 HEALTH_TEST = list(FROZEN.health_test)
 VALIDATION = frozenset("builder_environment builder_tools fmt clippy doc generator build test gate audit deny advisory_db licenses "
@@ -162,9 +165,8 @@ def inspect_image(ev, kind, path, arch, ref, profile=FROZEN):
     if kind == "runtime":
         require(config["User"] == "1000" and config["Entrypoint"] == ["sleet"], "runtime user/entrypoint mismatch")
         labels = info.get("Labels") or config["Labels"]
-        for key, value in {"schema_version": SCHEMA_VERSION, "schema_filename": MAIN, "repo": SCHEMA_REPO,
-                           "ref": SCHEMA_REF}.items():
-            require(labels.get(f"org.sleet.uci.{key}") == value, f"incorrect runtime schema label {key}")
+        for key, value in RUNTIME_SCHEMA_LABELS.items():
+            require(labels.get(key) == value, f"incorrect runtime schema label {key}")
         config = config | {"Healthcheck": healthcheck(info, profile)}
         runtime_config(config, profile)
         write_json(ev / "runtime-filesystem.json", filesystem(podman, ref, arch))

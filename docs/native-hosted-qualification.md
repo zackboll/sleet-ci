@@ -79,7 +79,13 @@ where `ROLE` is `amd64`, `arm64` or `verdict`. Each architecture envelope binds
 the profile, source, companion commit/tree, run and attempt to checksummed
 gate records. The verifier rejects wrong/missing architecture, controller or
 attempt, missing or failed gates, extra evidence paths, invalid image/SBOM
-bindings, and wrong broker image identities. Redacted findings keep only
+bindings, and wrong broker image identities. For each architecture, R1 requires
+distinct builder and runtime manifest and config digests. It checks the builder's
+`/build` workdir and toolchain environment and the runtime's Micro startup,
+schema labels and exec healthcheck against both raw image configs and native
+inspection records. Those records must agree with the manifest, verified
+content inventory and role-specific SBOM. The release binary hashes must still
+match. Redacted findings keep only
 policy-relevant fields. The archive includes image descriptors and native
 blob-verification records, not image layers, raw secret matches, registry
 auth, runtime network inspection or general machine logs. Offline replay
@@ -119,9 +125,11 @@ remain separate and unchanged.
   profile. They require a separate independent disposition and prevent
   acceptance as configured. A new source or policy disposition requires
   independent review, not a rerun that ignores the gate.
-- Companion suite and `make check`: 105 tests; shell syntax, pinned actionlint
-  `1.7.9`, and nine focused routing, isolation, export and fail-closed
-  verification tests passed. Focused tests use fixture data, not hosted jobs.
+- R1 companion regression coverage uses distinct builder and runtime evidence
+  on AMD64 and ARM64. It exercises duplicate identities, swapped roles, missing
+  or conflicting configurations, inconsistent associations, mismatched binary
+  hashes, and historical and local profile boundaries. These are fixture tests,
+  not hosted jobs. Hosted qualification remains `NOT_EXECUTED`.
 - Frozen run `50233213877`, attempt `1`: original nine ZIPs verified and
   `verdict.json` and `verification.log` replayed byte-identically in a
   network-disabled sandbox with the archive read-only. SHA-256 values:
