@@ -2,7 +2,7 @@
 set -uo pipefail
 output=/evidence
 bad=0
-[[ $# == 4 ]] || exit 2
+[[ $# == 4 || ( $# == 5 && $5 == nonpublishing ) ]] || exit 2
 rust=$1 audit_version=$2 deny_version=$3 about_version=$4
 run() {
     local name=$1 code=0 status
@@ -42,6 +42,9 @@ audit_databases() {
 run builder_environment builder_environment
 if ((bad != 0)); then exit "$bad"; fi
 run builder_tools versions
+if [[ ${5:-} == nonpublishing ]]; then
+    run locked_dependencies bash -c 'cargo fetch --locked && cargo metadata --frozen --format-version 1 >/dev/null'
+fi
 run fmt cargo fmt --all -- --check
 run clippy cargo clippy --locked --workspace --all-targets -- -D warnings
 run doc cargo doc --locked --workspace --no-deps --document-private-items
@@ -51,7 +54,12 @@ run test cargo test --locked --workspace
 run gate make gate CONTAINER=0
 # Direct exits are authoritative, irrespective of Makefile's || true.
 run audit cargo audit
-run deny cargo deny check --config .cargo/deny.toml
+if [[ ${5:-} == nonpublishing ]]; then
+    # With cargo-deny 0.20.2 --config is a top-level option.
+    run deny cargo deny --config .cargo/deny.toml check
+else
+    run deny cargo deny check --config .cargo/deny.toml
+fi
 run advisory_db audit_databases
 run licenses make licenses CONTAINER=0
 run license_artifact bash -c 'test -s THIRD_PARTY_LICENSES.html && cp THIRD_PARTY_LICENSES.html /evidence/'

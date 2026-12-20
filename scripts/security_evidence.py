@@ -56,7 +56,10 @@ def main():
         "sast": sorted(p for p in tracked if p.endswith(".rs")),
         "compose": sorted(p for p in tracked if p.endswith((".yaml", ".yml")) and Path(p).name.startswith("compose")),
     })
-    print(scan_gate(args.evidence, read_json(args.evidence / "context.json")))
+    context = read_json(args.evidence / "context.json")
+    if context.get("campaign", {}).get("scope") == "hosted-nonpublishing":
+        context = context["campaign"]
+    print(scan_gate(args.evidence, context))
 
 
 if __name__ == "__main__":

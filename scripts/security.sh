@@ -7,10 +7,19 @@ tmp=$(mktemp -d "${RUNNER_TEMP:?}/sleet-security.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir -p "$ev/logs" "$ev/results"
 python3 scripts/provenance.py check controller/controller.json source
-cp controller/controller.json "$ev/context.json"
 python3 scripts/tools.py --directory "$tmp/bin" trivy gitleaks
 export PATH="$tmp/bin:$PATH"
 semgrep=docker.io/semgrep/semgrep@sha256:2408c330d17e5454690bb878ecbe48161ca20dca131c763128f0dc4b01e27d40
+engine=docker
+if [[ ${1:-} == nonpublishing ]]; then
+    python3 scripts/hosted.py check-controller controller/controller.json
+    python3 scripts/native_evidence.py controller/controller.json "$ev" "${QUAL_ARCH:?}" init
+    engine=podman
+    podman pull "$semgrep"
+    [[ $(podman image inspect --format '{{.Os}}/{{.Architecture}}' "$semgrep") == "linux/${QUAL_ARCH:?}" ]]
+else
+    cp controller/controller.json "$ev/context.json"
+fi
 rules=bcee624f7732fd29d7fea9a3256a4aa9d3a9bbe3
 git init -q "$tmp/rules"
 git -C "$tmp/rules" fetch -q --depth=1 https://github.com/semgrep/semgrep-rules.git "$rules"
@@ -22,11 +31,11 @@ mkdir "$tmp/scan"
 git -C source archive HEAD | tar -x -C "$tmp/scan"
 : > "$tmp/scan/.semgrepignore"
 semgrep_run() {
-    docker run --rm --network none -e SEMGREP_SEND_METRICS=off \
+    "$engine" run --rm --network none -e SEMGREP_SEND_METRICS=off \
         -v "$tmp/scan:/src:ro" -v "$tmp/rules/rust/lang/security:/rules:ro" -v "$ci/policy:/policy:ro" \
         -w /src "$semgrep" semgrep "$@"
 }
-{ git --version; docker version; trivy --version; gitleaks version; printf '%s\n' "$semgrep" "$rules";
+{ git --version; "$engine" version; trivy --version; gitleaks version; printf '%s\n' "$semgrep" "$rules";
   semgrep_run --version; } > "$ev/tools.log" 2>&1
 bad=0
 record() {

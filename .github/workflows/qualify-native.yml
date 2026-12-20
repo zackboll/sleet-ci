@@ -1,0 +1,90 @@
+name: Qualify Sleet natively (non-publishing)
+
+on:
+  workflow_dispatch:
+    inputs:
+      companion_sha:
+        description: Exact reviewed sleet-ci main commit to execute
+        type: string
+        required: true
+      source_sha:
+        description: Exact reviewed staged runtime candidate commit
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  REQUESTED_COMPANION_SHA: ${{ inputs.companion_sha }}
+
+jobs:
+  native:
+    name: Non-publishing native ${{ matrix.arch }}
+    if: ${{ github.repository == 'zackboll/sleet-ci' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 285
+    env:
+      QUAL_ARCH: ${{ matrix.arch }}
+      REQUESTED_SHA: ${{ inputs.source_sha }}
+      EVIDENCE_EXPORT: sleet-2026.11.01-runtime-stacked-r1-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Verify the dispatched companion commit
+        run: test "$GITHUB_SHA" = "$REQUESTED_COMPANION_SHA"
+      - name: Install and verify native rootless container prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y podman buildah uidmap slirp4netns netavark aardvark-dns
+      - name: Run all native, security and real-broker qualification gates
+        timeout-minutes: 265
+        run: bash scripts/hosted_native.sh
+      - name: Preserve allowlisted attempt evidence (no image layers)
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ env.EVIDENCE_EXPORT }}
+          path: ${{ env.EVIDENCE_EXPORT }}/
+          if-no-files-found: error
+          retention-days: 14
+
+  verdict:
+    name: Require complete same-attempt AMD64 and ARM64 evidence
+    needs: native
+    if: ${{ !cancelled() && github.repository == 'zackboll/sleet-ci' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - id: download
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: sleet-2026.11.01-runtime-stacked-r1-*-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
+          path: native-aggregate/
+          merge-multiple: false
+      - name: Verify both archives or record rejection
+        if: ${{ !cancelled() }}
+        env:
+          NATIVE_RESULT: ${{ needs.native.result }}
+          DOWNLOAD_RESULT: ${{ steps.download.outcome }}
+        run: python3 scripts/hosted.py verdict native-aggregate native-verdict
+      - name: Preserve terminal verdict or rejection
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sleet-2026.11.01-runtime-stacked-r1-verdict-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
+          path: native-verdict/
+          if-no-files-found: error
+          retention-days: 14

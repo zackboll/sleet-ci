@@ -2,7 +2,7 @@
 
 import re
 
-from profiles import CURRENT, HISTORICAL, PROFILES
+from profiles import HISTORICAL, PROFILES
 from provenance import digest, read_json, require
 
 RPM_ARCH = {"amd64": "x86_64", "arm64": "aarch64"}
@@ -101,7 +101,7 @@ def rpm_report(path, arch, profile=FROZEN, registry="127.0.0.1:5500"):
             before.get("gpg-pubkey") == ["0:c2a1e572-668fe8ef", "(none)"], "wrong Micro release or RPM signing key")
     require(all(before.get(pkg) == [profile.glibc_before, machine] for pkg in GLIBC), "unexpected original glibc identities")
     require(after == before | {pkg: [profile.glibc_after, machine] for pkg in GLIBC}, "unexpected Micro RPM changes")
-    if profile.id == CURRENT:
+    if profile.maintained_runtime:
         require(all(row[1] in (machine, "noarch") for name, row in before.items() if name != "gpg-pubkey"),
                 "foreign architecture in Micro inventory")
         for line in ("/etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux-10: OK",
@@ -111,7 +111,7 @@ def rpm_report(path, arch, profile=FROZEN, registry="127.0.0.1:5500"):
     scan = read_json(scan_file)
     child = read_json(path / "runtime.image.json")["digest"]
     manifest = path / "runtime.manifest.json"
-    if profile.id == CURRENT:
+    if profile.maintained_runtime:
         require(child == "sha256:" + digest(manifest.read_bytes()), "wrong runtime child manifest")
     ref = f"{qualification_repository('runtime', registry)}@{child}"
     meta = scan["Metadata"]
@@ -137,7 +137,7 @@ def sbom_binding(path, kind, arch, image, profile=FROZEN, registry="127.0.0.1:55
     bom = read_json(cdx)
     require(bom["bomFormat"] == "CycloneDX" and bom["specVersion"] == "1.6" and bom["components"],
             "expected a nonempty CycloneDX 1.6 inventory")
-    if profile.id == CURRENT:
+    if profile.maintained_runtime:
         subject = bom["metadata"]["component"]
         require(re.fullmatch(r"sha256:[0-9a-f]{64}", image) and subject["type"] == "container"
                 and subject["name"] == qualification_repository(kind, registry)

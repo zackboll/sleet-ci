@@ -4,6 +4,9 @@ This public companion qualifies immutable Git commits from [the Sleet GitHub mir
 
 See [versioned qualification profiles](docs/versioned-profiles.md) for the
 frozen campaign, the local Sleet v2026.11.01 requirements, and authorization boundaries.
+The separate [non-publishing native campaign](docs/native-hosted-qualification.md)
+is scoped to the MR !2 stacked runtime candidate. It does not use the GHCR
+workflow or its package preflight. Native hosted qualification is still pending.
 
 ## Integrated baseline
 
