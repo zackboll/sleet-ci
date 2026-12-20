@@ -2,6 +2,64 @@
 
 An offline replay answers: **does this saved full attempt reproduce the historical verifier's verdict and log?** It does not run tests, rebuild images, rescan against current data, or contact GitHub, GitLab or GHCR. It is not a new hosted qualification.
 
+## Nonpublishing native attempts
+
+After a separately authorized attempt completes, use the exact run, attempt,
+companion commit **and tree** from the independent review/dispatch record and
+collect before the 14-day retention expires or another attempt is started.
+Set `EVIDENCE_DIR` to a new absolute path outside the checkouts, under a trusted
+parent. The collector uses the already authenticated `gh` session and GitHub
+REST `GET` only:
+
+```bash
+python3 scripts/archive_campaign.py collect-native --run "$RUN_ID" --attempt "$ATTEMPT" \
+  --companion "$SCANNER_COMPANION_COMMIT" --companion-tree "$SCANNER_COMPANION_TREE" \
+  --source 033732d98017e93bd29fbb0bb57883ae1f589147 \
+  --tree 8c20166de7f57cc349f303b42236a1993fd19554 --output "$EVIDENCE_DIR"
+```
+
+This mode retains API attempt, job and artifact metadata and the original
+sanitized ZIPs by artifact ID and GitHub-recorded SHA-256. It verifies the
+architecture envelopes and their file inventories, and preserves the hosted
+conclusion, per-job conclusions and terminal verdict or rejection. It does not
+download raw Actions logs. A completed archival can be partial (see
+`missing_roles`); a failed gate's valid reports and exit records are retained,
+while malformed scanner reports are withheld. Neither partial evidence nor an
+unsuccessful acquisition can substitute for the complete pair.
+
+An authorized collector should independently confirm the identities and
+record the returned `manifest_sha256` via an authenticated review record
+along with the run, attempt, companion/source identities, artifact IDs, and
+ZIP digests. Make that record available to the reviewer **separately** from
+the archive. Store the archive read-only or in immutably versioned storage.
+A digest supplied solely by the archive, editable metadata, or a repackaged
+ZIP is not evidence of origin. This chain relies on authenticated GitHub
+acquisition and authenticated transfer of the pin; GitHub's API responses
+and the local manifest are not signed attestations.
+
+Use a clean trusted companion checkout and a clean detached checkout of the
+preserved source with its full history. With the independently authenticated
+digest in `NATIVE_MANIFEST_SHA256`, run:
+
+```bash
+python3 scripts/adjudicate.py "$EVIDENCE_DIR" "$SOURCE_CHECKOUT" \
+  --companion "$SCANNER_COMPANION_COMMIT" --run "$RUN_ID" --attempt "$ATTEMPT" \
+  --manifest-sha256 "$NATIVE_MANIFEST_SHA256"
+```
+
+The command checks both original architecture ZIPs and the terminal ZIP before
+observing each architecture against the pinned source and its full text-patch
+inventory. A consistent failed finding gate can yield `OBSERVED_ONLY`; the
+archived `QUALIFICATION_FAILED` and hosted failure remain unchanged. Missing
+or inconsistent evidence returns `BLOCKED`. The proposal always reports
+`qualification: NOT_EVALUATED` and `effective_policy: false`. Do not pass
+`--records` for evidence intake. Any later records review is separate; in
+archive mode it requires `--records` and `--arch` for the selected record
+while still checking both architecture observations.
+
+The historical collection and replay procedure below is unchanged. Do not
+point the historical verifier at a nonpublishing native archive.
+
 ## Collect before expiration
 
 The workflow retains Actions artifacts for 14 days. Collect every attempt you need before expiration and **before** starting a rerun. Use the run ID, attempt number and exact commits from the independent review record, not the latest run on a branch or a same-tree merge commit.

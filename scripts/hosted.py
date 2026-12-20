@@ -19,7 +19,7 @@ from provenance import (COMPANION, GITHUB, GITLAB, SCHEMA_DIR, SCHEMA_FILES, SCH
                         hosted_controller, qualification_profile, read_json, require, sha, verify_harness_index, write_json)
 from runtime_evidence import rpm_report, runtime_config
 from security_evidence import scan_gate
-from source_history import COVERAGE, HISTORY_GATE, pinned_inventory, verify_coverage
+from source_history import COVERAGE, HISTORY_GATE, pinned_inventory, same, verify_coverage
 from verdict import MACHINES, SECURITY, cert_junit, harness_check, image_descriptor, result_check
 from verify_archive import MAX_EXPANDED, MAX_ZIP, extract_zip
 
@@ -46,8 +46,8 @@ LIFECYCLE_FILES = {"controller.json", "runtime.association.json", "harness.image
 SECURITY_FILES = {"context.json", "scan-targets.json", "sast.json", "compose.json", "iac.json", "secrets.json", COVERAGE}
 NATIVE_LOGS = {"runtime_build", "advisory_db", "native"}
 LIFECYCLE_LOGS = {"schema", "default_image", "harness_runtime_image", "default_shutdown", "harness_shutdown"}
-GROUPS = (("evidence", NATIVE_GATES, NATIVE_FILES, NATIVE_LOGS),
-          ("security-evidence", SECURITY_GATES | SECURITY_RAW, SECURITY_FILES, set()),
+GROUPS = (("security-evidence", SECURITY_GATES | SECURITY_RAW, SECURITY_FILES, set()),
+          ("evidence", NATIVE_GATES, NATIVE_FILES, NATIVE_LOGS),
           ("lifecycle", LIFECYCLE_GATES, LIFECYCLE_FILES, LIFECYCLE_LOGS))
 
 
@@ -203,18 +203,7 @@ def copy_files(src, dest, names):
             continue
         target = dest / name
         target.parent.mkdir(parents=True, exist_ok=True)
-        if name in {"sast.json", "compose.json"}:
-            report = read_json(regular(path))
-            write_json(target, {"errors": ["scanner error"] * len(report["errors"]),
-                                "paths": {"scanned": report["paths"]["scanned"]}, "results": [
-                                    {key: row[key] for key in ("check_id", "path", "start", "end")}
-                                    for row in report["results"]]})
-        elif name == "iac.json":
-            report = read_json(regular(path))
-            write_json(target, {"SchemaVersion": report["SchemaVersion"], "Results": [
-                {key: row[key] for key in ("Target", "Class", "Type", "MisconfSummary") if key in row} |
-                {"reported_findings": len(row.get("Misconfigurations", []))} for row in report.get("Results", [])]})
-        elif name in {"junit.xml", "junit-smoke.xml"}:
+        if name in {"junit.xml", "junit-smoke.xml"}:
             # Retain only the fields the CERT gate actually verifies. In particular
             # omit container hostnames, timestamps and captured diagnostic streams.
             root = ET.Element("testsuites")
@@ -232,13 +221,40 @@ def copy_files(src, dest, names):
             shutil.copyfile(regular(path), target)
 
 
-def export(ci, output, arch, stages, host_file):
-    ctl = expected_controller(ci)
-    require(set(stages) == STAGES, "wrong stage set")
-    output.mkdir()
-    for directory, gates, filenames, keep in GROUPS:
-        copy_statuses(ci / directory, output / directory, gates, keep)
-        copy_files(ci / directory, output / directory, filenames)
+def reduced_scanner_report(path):
+    def select(row, keys, kind, required=()):
+        require(isinstance(row, dict) and set(required) <= row.keys(), "missing scanner metadata")
+        selected = {key: row[key] for key in keys.split() if key in row}
+        require(all(type(value) is kind for value in selected.values()), "invalid scanner metadata")
+        return selected
+
+    report = read_json(regular(path), reject_duplicates=True)
+    if path.name != "iac.json":
+        scanned = report["paths"]["scanned"]
+        require(isinstance(scanned, list) and all(isinstance(p, str) for p in scanned) and
+                isinstance(report["errors"], list) and isinstance(report["results"], list), "invalid Semgrep report")
+        return {"errors": ["scanner error"] * len(report["errors"]), "paths": {"scanned": scanned}, "results": [
+            select(row, "check_id path", str, ("check_id", "path")) |
+            {key: select(row[key], "line col offset", int, ("line", "col")) for key in ("start", "end")}
+            for row in report["results"]]}
+
+    def iac_row(row):
+        raw = row.get("Misconfigurations", [])
+        require(isinstance(raw, list), "invalid IaC findings")
+        reduced = select(row, "Target Class Type", str) | {"reported_findings": len(raw)}
+        if "MisconfSummary" in row:
+            reduced["MisconfSummary"] = select(row["MisconfSummary"], "Successes Failures Exceptions", int)
+        if raw:
+            reduced["findings"] = [select(item, "ID AVDID Severity Status", str) |
+                                   select(item.get("CauseMetadata", {}), "StartLine EndLine", int) for item in raw]
+        return reduced
+
+    rows = report.get("Results", [])
+    require(type(report["SchemaVersion"]) is int and isinstance(rows, list), "invalid IaC report")
+    return {"SchemaVersion": report["SchemaVersion"], "Results": [iac_row(row) for row in rows]}
+
+
+def export_lifecycle_extras(ci, output):
     lifecycle = ci / "lifecycle"
     if (lifecycle / "runtime.podman-inspect.json").is_file():
         info, = read_json(regular(lifecycle / "runtime.podman-inspect.json"))
@@ -257,18 +273,51 @@ def export(ci, output, arch, stages, host_file):
                 "state": {key: state[key] for key in ("Status", "ExitCode", "OOMKilled")},
                 "sigterm": "received SIGTERM" in broker, "orderly": "shutdown complete" in broker,
             })
+
+
+def export(ci, output, arch, stages, host_file):
+    ctl = expected_controller(ci)
+    require(set(stages) == STAGES, "wrong stage set")
     host = read_json(regular(host_file)) if host_file.is_file() else None
-    write_json(output / "archive.json", {"version": 1, "controller": ctl, "architecture": arch, "host": host,
-                                        "stages": stages, "files": inventory(output)})
+    output.mkdir()
+    report_errors = []
+    try:
+        # Seal the security evidence even if a later build/lifecycle export fails.
+        for directory, gates, filenames, keep in GROUPS:
+            src, dest = ci / directory, output / directory
+            copy_statuses(src, dest, gates, keep)
+            if directory == "security-evidence":
+                reports = {"sast.json", "compose.json", "iac.json"}
+                for name in sorted(reports):
+                    if (src / name).is_file():
+                        try:
+                            reduced = reduced_scanner_report(src / name)
+                        except (ValueError, LookupError, TypeError, AttributeError, RecursionError):
+                            report_errors.append(name)
+                        else:
+                            write_json(dest / name, reduced)
+                filenames = filenames - reports
+            copy_files(src, dest, filenames)
+        export_lifecycle_extras(ci, output)
+    finally:
+        write_json(output / "archive.json", {"version": 1, "controller": ctl, "architecture": arch, "host": host,
+                                            "stages": stages, "files": inventory(output)})
+    require(not report_errors, f"withheld malformed scanner reports: {', '.join(report_errors)}")
 
 
-def archive_check(path, ctl, arch):
-    envelope = read_json(regular(path / "archive.json"))
-    require(envelope["version"] == 1 and envelope["controller"] == ctl and envelope["architecture"] == arch,
+def archive_envelope(path, ctl, arch):
+    envelope = read_json(regular(path / "archive.json"), reject_duplicates=True)
+    require(type(envelope["version"]) is int and envelope["version"] == 1 and
+            same(envelope["controller"], ctl) and envelope["architecture"] == arch,
             "archive profile, campaign or architecture mismatch")
     require(path.name == artifact_name(ctl, arch), "wrong attempt-specific archive name")
     require(envelope["files"] == inventory(path), "archive file inventory or bytes changed")
     require(envelope["files"].keys() <= allowed_paths(), "non-allowlisted archive content")
+    return envelope
+
+
+def archive_check(path, ctl, arch):
+    envelope = archive_envelope(path, ctl, arch)
     require(envelope["stages"] == dict.fromkeys(STAGES, 0) and
             all(type(code) is int for code in envelope["stages"].values()), "missing or failed architecture stage")
     require(envelope["host"] == architecture_context(arch) | {"cpu_architecture": arch, "podman_architecture": arch,

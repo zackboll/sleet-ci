@@ -53,6 +53,8 @@ class HostedConfigurationTests(unittest.TestCase):
         self.assertEqual(text.count("persist-credentials: false"), 2)
         self.assertIn("needs.native.result", text)
         self.assertIn("steps.download.outcome", text)
+        self.assertIn("fail-fast: false", text)
+        self.assertRegex(text, r"Preserve allowlisted attempt evidence \(no image layers\)\n +if: \$\{\{ !cancelled\(\) \}\}")
 
     def test_loopback_only_push_and_no_workflow_image_upload(self):
         native_text = (REPO / "scripts/native.sh").read_text()
